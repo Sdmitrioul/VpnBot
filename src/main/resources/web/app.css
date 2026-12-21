@@ -1,0 +1,259 @@
+:root {
+    color-scheme: light dark;
+    --bg: #f5f6f8;
+    --card: #ffffff;
+    --text: #1d2330;
+    --muted: #667085;
+    --border: #e1e4ea;
+    --accent: #2f6fde;
+    --accent-text: #ffffff;
+    --danger: #c9372c;
+    --radius: 10px;
+}
+
+@media (prefers-color-scheme: dark) {
+    :root {
+        --bg: #14171c;
+        --card: #1d2128;
+        --text: #e6e8ec;
+        --muted: #98a1b0;
+        --border: #2e343e;
+        --accent: #5b8ff0;
+        --danger: #f0776b;
+    }
+}
+
+* {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+main {
+    max-width: 920px;
+    margin: 0 auto;
+    padding: 24px 16px;
+}
+
+h1 {
+    font-size: 22px;
+    margin: 0;
+}
+
+h2 {
+    font-size: 18px;
+    margin: 0 0 4px;
+}
+
+header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 16px;
+}
+
+.card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+}
+
+.login {
+    max-width: 340px;
+    margin: 12vh auto 0;
+    padding: 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+label {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-weight: 500;
+}
+
+input {
+    font: inherit;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--bg);
+    color: var(--text);
+}
+
+input:focus-visible, button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+}
+
+button {
+    font: inherit;
+    font-weight: 500;
+    padding: 8px 14px;
+    border-radius: 8px;
+    border: 1px solid var(--accent);
+    background: var(--accent);
+    color: var(--accent-text);
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+button:disabled {
+    opacity: .6;
+    cursor: progress;
+}
+
+button.secondary {
+    background: transparent;
+    color: var(--text);
+    border-color: var(--border);
+}
+
+button.danger {
+    background: transparent;
+    color: var(--danger);
+    border-color: var(--border);
+}
+
+button.small {
+    padding: 4px 10px;
+    font-size: 13px;
+}
+
+.actions {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.table-card {
+    overflow-x: auto;
+}
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+th, td {
+    text-align: left;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+}
+
+th {
+    font-size: 13px;
+    color: var(--muted);
+    font-weight: 500;
+}
+
+tbody tr:last-child td {
+    border-bottom: none;
+}
+
+td.name {
+    font-weight: 500;
+    word-break: break-all;
+}
+
+td.mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 13px;
+}
+
+.row-actions {
+    text-align: right;
+}
+
+td.row-actions .actions {
+    justify-content: flex-end;
+    flex-wrap: nowrap;
+}
+
+.muted {
+    color: var(--muted);
+}
+
+#empty {
+    padding: 16px;
+    margin: 0;
+}
+
+.hint {
+    font-size: 13px;
+    margin: 0;
+}
+
+.error {
+    color: var(--danger);
+    margin: 0;
+}
+
+.error:empty {
+    display: none;
+}
+
+dialog {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--card);
+    color: var(--text);
+    padding: 20px;
+    width: min(380px, calc(100vw - 32px));
+}
+
+dialog::backdrop {
+    background: rgb(0 0 0 / .45);
+}
+
+dialog form {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+#view-dialog {
+    text-align: center;
+}
+
+#view-dialog .actions {
+    justify-content: center;
+    margin-top: 14px;
+}
+
+#view-qr {
+    display: block;
+    width: 100%;
+    max-width: 300px;
+    height: auto;
+    margin: 12px auto;
+    background: #fff;
+    border-radius: 6px;
+    image-rendering: pixelated;
+}
+
+.visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+}
+
+@media (max-width: 560px) {
+    th:nth-child(2), td:nth-child(2) {
+        display: none;
+    }
+
+    th, td {
+        padding: 10px;
+    }
+}

@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="robots" content="noindex, nofollow">
+    <title>WireGuard VPN</title>
+    <link rel="stylesheet" href="/app.css">
+    <script src="/app.js" defer></script>
+</head>
+<body>
+<main>
+    <section id="login-view" hidden>
+        <form id="login-form" class="card login">
+            <h1>WireGuard VPN</h1>
+            <label>Username
+                <input name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+            </label>
+            <label>Password
+                <input name="password" type="password" autocomplete="current-password" required>
+            </label>
+            <p class="error" id="login-error" role="alert"></p>
+            <button type="submit">Log in</button>
+        </form>
+    </section>
+
+    <section id="app-view" hidden>
+        <header>
+            <h1>VPN configs</h1>
+            <div class="actions">
+                <button id="new-config" type="button">+ New config</button>
+                <button id="logout" type="button" class="secondary">Log out</button>
+            </div>
+        </header>
+        <p class="error" id="app-error" role="alert"></p>
+        <div class="card table-card">
+            <table>
+                <thead>
+                <tr>
+                    <th>Name</th>
+                    <th>Owner</th>
+                    <th>Address</th>
+                    <th class="row-actions"><span class="visually-hidden">Actions</span></th>
+                </tr>
+                </thead>
+                <tbody id="configs"></tbody>
+            </table>
+            <p id="empty" class="muted" hidden>No configs yet. Create one with “New config”.</p>
+        </div>
+    </section>
+</main>
+
+<dialog id="view-dialog">
+    <h2 id="view-title"></h2>
+    <p class="muted" id="view-subtitle"></p>
+    <img id="view-qr" alt="QR code of the config" width="300" height="300">
+    <p class="muted hint">Scan it with the WireGuard app, or download the file. Treat it as a password.</p>
+    <div class="actions">
+        <button id="download" type="button">Download .conf</button>
+        <button type="button" class="secondary" data-close>Close</button>
+    </div>
+</dialog>
+
+<dialog id="create-dialog">
+    <form id="create-form">
+        <h2>New config</h2>
+        <label>Name
+            <input name="name" maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false"
+                   placeholder="e.g. iphone" required>
+        </label>
+        <p class="muted hint">Letters, digits, “_” or “-”, up to 32 characters.</p>
+        <p class="error" id="create-error" role="alert"></p>
+        <div class="actions">
+            <button type="submit">Create</button>
+            <button type="button" class="secondary" data-close>Cancel</button>
+        </div>
+    </form>
+</dialog>
+</body>
+</html>

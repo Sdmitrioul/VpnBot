@@ -1,6 +1,5 @@
 package com.dskroba.vpn.principal;
 
-import com.dskroba.vpn.telegram.TelegramId;
 import com.dskroba.vpn.type.UserVpnConfiguration;
 
 import java.util.LinkedList;

@@ -10,11 +10,6 @@ public record DatabaseProperties(
         @NotBlank
         String principals,
         @NotBlank
-        String principalStates,
-        @NotBlank
-        String principalHandlers,
-        @NotBlank
         String path
 ) {
 }
-

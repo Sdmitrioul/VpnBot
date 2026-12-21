@@ -1,0 +1,179 @@
+package com.dskroba.vpn.service;
+
+import com.dskroba.vpn.exception.CustomException;
+import com.dskroba.vpn.principal.Principal;
+import com.dskroba.vpn.principal.PrincipalData;
+import com.dskroba.vpn.principal.PrincipalService;
+import com.dskroba.vpn.principal.TelegramId;
+import com.dskroba.vpn.type.UserVpnConfiguration;
+import com.dskroba.vpn.utils.VpnUtils;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+
+import java.nio.charset.StandardCharsets;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import static com.dskroba.vpn.utils.VpnPrincipalConfigurationEncoder.configurationName;
+
+/**
+ * Device configurations stored in the principal DB. Every configuration has a peer block in the server configuration
+ * file named {@code <ownerId>_<name>}, the same naming the Telegram bot used, so its configurations stay manageable.
+ * New configurations are owned by {@link TelegramId#WEB}.
+ */
+public class VpnConfigService {
+    public static final int MAX_NAME_LENGTH = 32;
+
+    private static final Logger log = LogManager.getLogger(VpnConfigService.class);
+    private static final Pattern ADDRESS_PATTERN = Pattern.compile("(?m)^\\s*Address\\s*=\\s*([^\\s/,]+)");
+
+    /**
+     * Serializes changes: each one is a read-modify-write of both the principal and the server configuration file.
+     */
+    private final Lock updateLock = new ReentrantLock();
+    private final PrincipalService principalService;
+    private final VpnService vpnService;
+
+    public VpnConfigService(PrincipalService principalService, VpnService vpnService) {
+        this.principalService = principalService;
+        this.vpnService = vpnService;
+    }
+
+    public List<ConfigSummary> list() {
+        return principalService.getAllPrincipals().stream()
+                .flatMap(principal -> configurations(principal).stream()
+                        .map(configuration -> summary(principal, configuration)))
+                .sorted(Comparator.comparing(ConfigSummary::owner, Comparator.nullsLast(Comparator.naturalOrder()))
+                        .thenComparing(ConfigSummary::name))
+                .toList();
+    }
+
+    public ConfigDetails get(long ownerId, String name) {
+        Principal principal = principalService.getPrincipal(ownerId);
+        UserVpnConfiguration configuration = Optional.ofNullable(principal)
+                .flatMap(owner -> find(owner, name))
+                .orElseThrow(() -> new ConfigException(ConfigException.Reason.NOT_FOUND,
+                        "Config '%s' is not found".formatted(name)));
+        String conf = new String(configuration.content(), StandardCharsets.UTF_8);
+        return new ConfigDetails(summary(principal, configuration), configuration.content(), VpnUtils.generateQrPng(conf));
+    }
+
+    /**
+     * Adds a peer to the server configuration and stores the client configuration under {@link TelegramId#WEB}.
+     */
+    public ConfigDetails create(String name) {
+        validateName(name);
+        updateLock.lock();
+        try {
+            Principal owner = Optional.ofNullable(principalService.getPrincipal(TelegramId.WEB.telegramId()))
+                    .orElseGet(() -> Principal.builder(TelegramId.WEB).build());
+            if (find(owner, name).isPresent()) {
+                throw new ConfigException(ConfigException.Reason.DUPLICATE,
+                        "Config '%s' already exists".formatted(name));
+            }
+            String peerName = configurationName(owner.key(), name);
+            VpnService.UserConfiguration created = vpnService.createUserConfiguration(peerName);
+            UserVpnConfiguration configuration = new UserVpnConfiguration(name, created.file());
+            try {
+                principalService.savePrincipal(owner.toBuilder().addVpnConfiguration(configuration).build());
+            } catch (RuntimeException e) {
+                log.error("Unable to save config '{}', removing peer {} from the server configuration", name, peerName, e);
+                vpnService.deleteUserConfig(peerName);
+                throw e;
+            }
+            log.info("Config '{}' created, peer {}", name, peerName);
+            return new ConfigDetails(summary(owner, configuration), created.file(), created.image());
+        } finally {
+            updateLock.unlock();
+        }
+    }
+
+    /**
+     * Removes the peer first: if that fails the config stays listed and can be deleted again, rather than
+     * a forgotten peer keeping VPN access.
+     */
+    public void delete(long ownerId, String name) {
+        updateLock.lock();
+        try {
+            Principal owner = principalService.getPrincipal(ownerId);
+            if (owner == null || find(owner, name).isEmpty()) {
+                throw new ConfigException(ConfigException.Reason.NOT_FOUND, "Config '%s' is not found".formatted(name));
+            }
+            String peerName = configurationName(owner.key(), name);
+            vpnService.deleteUserConfig(peerName);
+            principalService.savePrincipal(owner.toBuilder().removeVpnConfiguration(name).build());
+            log.info("Config '{}' of @{} deleted, peer {}", name, owner.key().telegramHandle(), peerName);
+        } finally {
+            updateLock.unlock();
+        }
+    }
+
+    private static void validateName(String name) {
+        if (!VpnUtils.isValidConfigurationName(name)) {
+            throw new ConfigException(ConfigException.Reason.INVALID,
+                    "Name may contain only letters, digits, '_' or '-'");
+        }
+        if (name.length() > MAX_NAME_LENGTH) {
+            throw new ConfigException(ConfigException.Reason.INVALID,
+                    "Name must be at most %d characters".formatted(MAX_NAME_LENGTH));
+        }
+    }
+
+    private static Optional<UserVpnConfiguration> find(Principal principal, String name) {
+        return configurations(principal).stream()
+                .filter(configuration -> Objects.equals(configuration.name(), name))
+                .findFirst();
+    }
+
+    private static List<UserVpnConfiguration> configurations(Principal principal) {
+        return Optional.ofNullable(principal.context())
+                .map(PrincipalData::vpnConfigurations)
+                .orElse(List.of())
+                .stream()
+                .filter(Objects::nonNull)
+                .toList();
+    }
+
+    private static ConfigSummary summary(Principal principal, UserVpnConfiguration configuration) {
+        return new ConfigSummary(principal.id(), principal.key().telegramHandle(), configuration.name(),
+                address(configuration.content()));
+    }
+
+    /**
+     * @return the client address from the {@code [Interface]} section, {@code null} when it can't be found
+     */
+    static String address(byte[] conf) {
+        if (conf == null) {
+            return null;
+        }
+        Matcher matcher = ADDRESS_PATTERN.matcher(new String(conf, StandardCharsets.UTF_8));
+        return matcher.find() ? matcher.group(1) : null;
+    }
+
+    public record ConfigSummary(long ownerId, String owner, String name, String address) {
+    }
+
+    public record ConfigDetails(ConfigSummary summary, byte[] conf, byte[] png) {
+    }
+
+    public static final class ConfigException extends CustomException {
+        public enum Reason {INVALID, NOT_FOUND, DUPLICATE}
+
+        private final Reason reason;
+
+        public ConfigException(Reason reason, String message) {
+            super(message);
+            this.reason = reason;
+        }
+
+        public Reason reason() {
+            return reason;
+        }
+    }
+}

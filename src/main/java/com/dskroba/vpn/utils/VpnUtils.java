@@ -93,6 +93,21 @@ public final class VpnUtils {
         return result.stream().collect(Collectors.joining(System.lineSeparator()));
     }
 
+    /**
+     * Device configuration name may contain only letters, digits, '_' or '-'.
+     */
+    public static boolean isValidConfigurationName(String configurationName) {
+        if (configurationName == null || configurationName.isEmpty()) {
+            return false;
+        }
+        for (char character : configurationName.toCharArray()) {
+            if (!(Character.isLetter(character) || Character.isDigit(character) || character == '_' || character == '-')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public static VpnKeys generateKeys() {
         String clientPrivateKey = exec("wg genkey").trim();
         String clientPublicKey = execWithInput("wg pubkey", clientPrivateKey).trim();

@@ -5,7 +5,10 @@ plugins {
 }
 
 java {
-    sourceCompatibility = JavaVersion.VERSION_25
+    // Builds with JDK 25 whatever JVM runs Gradle
+    toolchain {
+        languageVersion.set(JavaLanguageVersion.of(25))
+    }
 }
 
 group = "com.dskroba"
@@ -21,8 +24,6 @@ dependencies {
     annotationProcessor("org.springframework.boot:spring-boot-configuration-processor")
     //RocksDB dependency
     implementation("org.rocksdb:rocksdbjni:9.8.4")
-    //Telegram bot library
-    implementation("com.github.pengrad:java-telegram-bot-api:7.11.0")
 
     implementation("com.google.code.gson:gson")
     implementation("com.google.guava:guava:33.4.0-jre")
@@ -36,4 +37,27 @@ dependencies {
 
 tasks.test {
     useJUnitPlatform()
+}
+
+// Application: build/libs/wireguard-vpn.jar (the name devops/deploy.sh uploads)
+tasks.bootJar {
+    archiveFileName.set("wireguard-vpn.jar")
+}
+
+tasks.jar {
+    enabled = false
+}
+
+// Console client: build/libs/wireguard-vpn-console.jar
+val consoleBootJar by tasks.registering(org.springframework.boot.gradle.tasks.bundling.BootJar::class) {
+    group = "build"
+    description = "Assembles executable jar of the console client"
+    archiveFileName.set("wireguard-vpn-console.jar")
+    mainClass.set("com.dskroba.vpn.console.VpnConsoleClient")
+    targetJavaVersion.set(java.targetCompatibility)
+    classpath(sourceSets.main.get().runtimeClasspath)
+}
+
+tasks.assemble {
+    dependsOn(consoleBootJar)
 }

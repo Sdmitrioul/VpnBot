@@ -1,7 +1,8 @@
 package com.dskroba.vpn.configuration;
 
-import com.dskroba.vpn.base.Listener;
+import com.dskroba.vpn.principal.PrincipalService;
 import com.dskroba.vpn.property.VpnProperties;
+import com.dskroba.vpn.service.VpnConfigService;
 import com.dskroba.vpn.service.VpnService;
 import com.dskroba.vpn.type.VpnServerConfiguration;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -23,8 +24,7 @@ public class VpnConfiguration {
     }
 
     @Bean
-    public Listener<String> removeUserListener() {
-        return _ -> {
-        };
+    public VpnConfigService vpnConfigService(PrincipalService principalService, VpnService vpnService) {
+        return new VpnConfigService(principalService, vpnService);
     }
 }

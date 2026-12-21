@@ -46,3 +46,4 @@ bin/
 /logs/**
 ./logs/
 /data/**
+/devops/deploy.env
