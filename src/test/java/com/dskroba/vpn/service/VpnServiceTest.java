@@ -58,7 +58,7 @@ class VpnServiceTest {
         assertTrue(content.startsWith(SERVER_CONFIGURATION), content);
         String publicKey = VpnUtils.peerPublicKeys(content, "0_iphone").getFirst();
         String presharedKey = presharedKey(content);
-        assertTrue(new String(created.file(), StandardCharsets.UTF_8).contains("Address = 10.7.0.2/24"));
+        assertTrue(new String(created.file(), StandardCharsets.UTF_8).contains("Address = 10.7.0.2/32"));
 
         // only wg set: no wg-quick down/up, so the other peers stay connected
         assertEquals(1, wg.commands.size());
@@ -377,6 +377,95 @@ class VpnServiceTest {
 
         assertEquals(List.of(), wg.commands);
         assertEquals(injected, Files.readString(configurationFile));
+    }
+
+    @Test
+    void allocatesInsideTheServerSubnetOnly() throws IOException {
+        Files.writeString(configurationFile, SERVER_CONFIGURATION + """
+
+                # BEGIN_PEER 0_router
+                [Peer]
+                PublicKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+                AllowedIPs = 10.7.0.2/32, 192.168.1.0/24, 0.0.0.0/0, fd00::2/128
+                # END_PEER 0_router
+
+                # BEGIN_PEER 0_laptop
+                [Peer]
+                PublicKey = BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+                AllowedIPs = 10.7.0.4/32
+                # END_PEER 0_laptop
+                """);
+
+        VpnService.UserConfiguration created = service.createUserConfiguration("0_iphone");
+
+        assertEquals("10.7.0.3/32", wg.last().get(8), "the gap, not past the out of subnet entries");
+        assertTrue(new String(created.file(), StandardCharsets.UTF_8).contains("Address = 10.7.0.3/32"));
+        assertTrue(Files.readString(configurationFile).contains("AllowedIPs = 10.7.0.3/32"));
+    }
+
+    @Test
+    void reusesTheAddressOfADeletedPeer() throws IOException {
+        service.createUserConfiguration("0_iphone");
+        service.createUserConfiguration("0_laptop");
+        service.deleteUserConfig("0_iphone", Set.of());
+
+        service.createUserConfiguration("0_tablet");
+
+        assertEquals("10.7.0.2/32", wg.last().get(8));
+    }
+
+    @Test
+    void refusesToAddWhenTheSubnetIsFull() throws IOException {
+        String full = SERVER_CONFIGURATION.replace("10.7.0.1/24", "10.7.0.1/30") + """
+
+                # BEGIN_PEER 0_laptop
+                [Peer]
+                PublicKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+                AllowedIPs = 10.7.0.2/32
+                # END_PEER 0_laptop
+                """;
+        Files.writeString(configurationFile, full);
+
+        CustomException e = assertThrows(CustomException.class, () -> service.createUserConfiguration("0_iphone"));
+
+        assertTrue(e.getMessage().contains("No free client address left in 10.7.0.0/30"), e.getMessage());
+        assertEquals(List.of(), wg.commands);
+        assertEquals(full, Files.readString(configurationFile));
+        assertEquals(List.of(configurationFile), filesIn(directory), "no backup or temporary file");
+    }
+
+    @Test
+    void refusesToAddWithoutAServerAddress() throws IOException {
+        String noAddress = SERVER_CONFIGURATION.replace("Address = 10.7.0.1/24\n", "");
+        Files.writeString(configurationFile, noAddress);
+
+        CustomException e = assertThrows(CustomException.class, () -> service.createUserConfiguration("0_iphone"));
+
+        assertTrue(e.getMessage().contains("no IPv4 Address"), e.getMessage());
+        assertEquals(List.of(), wg.commands);
+        assertEquals(noAddress, Files.readString(configurationFile));
+    }
+
+    @Test
+    void allocatesAboveTheMinimumClientAddress() {
+        VpnService bounded = new VpnService(configurationFile.toString(),
+                new VpnServerConfiguration("1.2.3.4", 51820, "serverKey", "8.8.8.8", "wg0", "10.7.0.99"), wg);
+
+        bounded.createUserConfiguration("0_iphone");
+
+        assertEquals("10.7.0.100/32", wg.last().get(8));
+    }
+
+    @Test
+    void minimumClientAddressIsOptionalAndValidated() {
+        assertEquals(null, new VpnServerConfiguration("1.2.3.4", 51820, "k", "8.8.8.8", "wg0", null).minClientIp());
+        assertEquals(null, new VpnServerConfiguration("1.2.3.4", 51820, "k", "8.8.8.8", "wg0", " ").minClientIp());
+        assertEquals("10.7.0.1",
+                new VpnServerConfiguration("1.2.3.4", 51820, "k", "8.8.8.8", "wg0", " 10.7.0.1 ").minClientIp());
+        for (String invalid : new String[]{"10.7.0", "10.7.0.256", "10.7.0.1/24", "localhost"}) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> new VpnServerConfiguration("1.2.3.4", 51820, "k", "8.8.8.8", "wg0", invalid), invalid);
+        }
     }
 
     @Test

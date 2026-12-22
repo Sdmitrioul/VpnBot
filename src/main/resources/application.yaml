@@ -1,7 +1,7 @@
 application:
   vpn:
     file: ${VPN_CONFIGURATION_FILE}
-    min-client-ip: ${VPN_MIN_CLIENT_IP:10.7.0.1}
+    min-client-ip: ${VPN_MIN_CLIENT_IP:}
     vpn-interface: ${VPN_INTERFACE:wg0}
     vpn-port: ${VPN_PORT:80}
     public-key: ${VPN_PUBLIC_KEY}

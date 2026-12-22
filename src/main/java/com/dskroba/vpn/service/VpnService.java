@@ -3,6 +3,7 @@ package com.dskroba.vpn.service;
 import com.dskroba.vpn.exception.CustomException;
 import com.dskroba.vpn.type.VpnKeys;
 import com.dskroba.vpn.type.VpnServerConfiguration;
+import com.dskroba.vpn.utils.ClientAddressAllocator;
 import com.dskroba.vpn.utils.CommandRunner;
 import com.dskroba.vpn.utils.VpnUtils;
 import com.dskroba.vpn.utils.WireGuardCli;
@@ -165,7 +166,8 @@ public class VpnService {
     }
 
     /**
-     * Writes the peer to the file, then adds it to the interface. If the interface can't be changed, the previous
+     * Allocates the lowest free address of the server's subnet ({@link ClientAddressAllocator#nextClientIp}), writes
+     * the peer to the file, then adds it to the interface. If the interface can't be changed, the previous
      * file is put back and the peer removed from the interface in case it was added partly.
      */
     public UserConfiguration createUserConfiguration(String configurationName) {
@@ -173,8 +175,7 @@ public class VpnService {
         try {
             VpnKeys keys = WireGuardKeys.generate();
             String mainConfiguration = mainConfigurationFileContent();
-            String clientIp = getNextPeerIp(mainConfiguration, serverConfiguration.minClientIp())
-                    .orElseThrow(() -> new CustomException("There is too much users!"));
+            String clientIp = ClientAddressAllocator.nextClientIp(mainConfiguration, serverConfiguration.minClientIp());
             String clientConfigFile = VpnUtils.generateUserConfig(keys, clientIp, serverConfiguration);
             byte[] png = VpnUtils.generateQrPng(clientConfigFile);
             String newPeerBlock = VpnUtils.generatePeerBlock(keys, configurationName, clientIp);

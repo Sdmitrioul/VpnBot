@@ -80,7 +80,7 @@ public final class Fakes {
             String conf = """
                     [Interface]
                     PrivateKey = %s
-                    Address = 10.7.0.%d/24
+                    Address = 10.7.0.%d/32
                     DNS = 8.8.8.8
                     """.formatted(keys.privateKey(), nextIp++);
             return new UserConfiguration(conf.getBytes(StandardCharsets.UTF_8), PNG);

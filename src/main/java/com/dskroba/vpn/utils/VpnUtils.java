@@ -22,8 +22,6 @@ import java.util.regex.Pattern;
 public final class VpnUtils {
     private static final Logger log = LogManager.getLogger(VpnUtils.class);
 
-    private static final Pattern ALLOWED_IPS_PATTERN =
-            Pattern.compile("AllowedIPs\\s*=\\s*(\\d+\\.\\d+\\.\\d+\\.\\d+)");
     private static final Pattern PRIVATE_KEY_PATTERN = Pattern.compile("(?mi)^\\s*PrivateKey\\s*=\\s*(\\S+)\\s*$");
     private static final String BEGIN_PEER = "BEGIN_PEER";
     private static final String END_PEER = "END_PEER";
@@ -40,43 +38,6 @@ public final class VpnUtils {
     private static final Map<EncodeHintType, Object> ENCODER_HINTS = Map.of(
             EncodeHintType.ERROR_CORRECTION, ErrorCorrectionLevel.M,
             EncodeHintType.MARGIN, 2);
-
-    private static long ipToLong(String ip) {
-        String[] parts = ip.split("\\.");
-        return (Long.parseLong(parts[0]) << 24)
-                | (Long.parseLong(parts[1]) << 16)
-                | (Long.parseLong(parts[2]) << 8)
-                | Long.parseLong(parts[3]);
-    }
-
-    private static String longToIp(long ip) {
-        return ((ip >> 24) & 0xFF) + "."
-                + ((ip >> 16) & 0xFF) + "."
-                + ((ip >> 8) & 0xFF) + "."
-                + (ip & 0xFF);
-    }
-
-    public static Optional<String> getNextPeerIp(String content, String minApi) {
-        Matcher matcher = ALLOWED_IPS_PATTERN.matcher(content);
-
-        Set<Long> existedIps = new HashSet<>();
-        long minIp = ipToLong(minApi);
-        while (matcher.find()) {
-            long current = ipToLong(matcher.group(1));
-            existedIps.add(current);
-            if (current < minIp) {
-                minIp = current;
-            }
-        }
-
-        for (long i = minIp + 1; i < Integer.MAX_VALUE; i++) {
-            if (existedIps.contains(i)) {
-                continue;
-            }
-            return Optional.of(longToIp(i));
-        }
-        return Optional.empty();
-    }
 
     /**
      * Public keys of the peer blocks named {@code name}, between {@code # BEGIN_PEER <name>} and
@@ -244,11 +205,17 @@ public final class VpnUtils {
                 endPeerMarker(clientConfigName));
     }
 
+    /**
+     * The client configuration. Its {@code Address} is the client's single address, {@code /32}: the server routes
+     * only that address to the client ({@code AllowedIPs = <ip>/32} on the server), and the client sends everything
+     * through the tunnel with {@code AllowedIPs = 0.0.0.0/0}, so it needs no on-link route for the VPN subnet, which
+     * could also clash with a local network that uses the same range.
+     */
     public static String generateUserConfig(VpnKeys keys, String clientIp, VpnServerConfiguration vpnServerConfiguration) {
         return """
                 [Interface]
                 PrivateKey = %s
-                Address = %s/24
+                Address = %s/32
                 DNS = %s
                 
                 [Peer]

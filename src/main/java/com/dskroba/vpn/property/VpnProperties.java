@@ -11,7 +11,7 @@ import org.springframework.validation.annotation.Validated;
 public record VpnProperties(
         @NotBlank
         String file,
-        @NotBlank
+        // optional lower bound of client addresses, blank for none (validated by VpnServerConfiguration)
         String minClientIp,
         @NotBlank
         String vpnInterface,

@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 
 import com.dskroba.vpn.exception.CustomException;
 import com.dskroba.vpn.type.VpnKeys;
+import com.dskroba.vpn.type.VpnServerConfiguration;
 
 import java.util.List;
 import java.util.Optional;
@@ -13,106 +14,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class VpnUtilsTest {
-    @Test
-    public void getNextIPBasic() {
-        assertEquals("10.7.0.2", VpnUtils.getNextPeerIp("""
-                [Interface]
-                Address = 10.7.0.1/24
-                PrivateKey = <server_pr_key>
-                ListenPort = 80
-                PostUp = iptables -A FORWARD -i wg0 -j ACCEPT; iptables -t nat -A POSTROUTING -o ppp0 -j MASQUERADE
-                PostDown = iptables -D FORWARD -i wg0 -j ACCEPT; iptables -t nat -D POSTROUTING -o ppp0 -j MASQUERADE
-                
-                
-                # BEGIN_PEER ****
-                [Peer]
-                PublicKey = <maskerd-key>
-                PresharedKey = <presh-key>
-                AllowedIPs = 10.7.0.21/32
-                # END_PEER ****
-                """, "10.7.0.1").get());
-    }
-
-    @Test
-    public void getNextIP() {
-        assertEquals("10.7.0.2", VpnUtils.getNextPeerIp("""
-                [Interface]
-                Address = 10.7.0.1/24
-                PrivateKey = <server_pr_key>
-                ListenPort = 80
-                PostUp = iptables -A FORWARD -i wg0 -j ACCEPT; iptables -t nat -A POSTROUTING -o ppp0 -j MASQUERADE
-                PostDown = iptables -D FORWARD -i wg0 -j ACCEPT; iptables -t nat -D POSTROUTING -o ppp0 -j MASQUERADE
-                """, "10.7.0.1").get());
-    }
-
-    @Test
-    public void getNextIPBigFile() {
-        assertEquals("10.7.0.3", VpnUtils.getNextPeerIp("""
-                [Interface]
-                Address = 10.7.0.1/24
-                PrivateKey = <server_pr_key>
-                ListenPort = 80
-                PostUp = iptables -A FORWARD -i wg0 -j ACCEPT; iptables -t nat -A POSTROUTING -o ppp0 -j MASQUERADE
-                PostDown = iptables -D FORWARD -i wg0 -j ACCEPT; iptables -t nat -D POSTROUTING -o ppp0 -j MASQUERADE
-                
-                
-                # BEGIN_PEER ****
-                [Peer]
-                PublicKey = <maskerd-key>
-                PresharedKey = <presh-key>
-                AllowedIPs = 10.7.0.21/32
-                # END_PEER ****
-                # BEGIN_PEER ****
-                [Peer]
-                PublicKey = <maskerd-key>
-                PresharedKey = <presh-key>
-                AllowedIPs = 10.7.0.2/32
-                # END_PEER ****
-                # BEGIN_PEER ****
-                [Peer]
-                PublicKey = <maskerd-key>
-                PresharedKey = <presh-key>
-                AllowedIPs = 10.7.0.4/32
-                # END_PEER ****
-                # BEGIN_PEER ****
-                [Peer]
-                PublicKey = <maskerd-key>
-                PresharedKey = <presh-key>
-                AllowedIPs = 10.7.0.5/32
-                # END_PEER ****
-                # BEGIN_PEER ****
-                [Peer]
-                PublicKey = <maskerd-key>
-                PresharedKey = <presh-key>
-                AllowedIPs = 10.7.0.6/32
-                # END_PEER ****
-                # BEGIN_PEER ****
-                [Peer]
-                PublicKey = <maskerd-key>
-                PresharedKey = <presh-key>
-                AllowedIPs = 10.7.0.7/32
-                # END_PEER ****
-                # BEGIN_PEER ****
-                [Peer]
-                PublicKey = <maskerd-key>
-                PresharedKey = <presh-key>
-                AllowedIPs = 10.7.0.8/32
-                # END_PEER ****
-                # BEGIN_PEER ****
-                [Peer]
-                PublicKey = <maskerd-key>
-                PresharedKey = <presh-key>
-                AllowedIPs = 10.7.0.9/32
-                # END_PEER ****
-                # BEGIN_PEER ****
-                [Peer]
-                PublicKey = <maskerd-key>
-                PresharedKey = <presh-key>
-                AllowedIPs = 10.7.0.10/32
-                # END_PEER ****
-                """, "10.7.0.1").get());
-    }
-
     @Test
     public void removePeer() {
         assertEquals("""
@@ -419,5 +320,26 @@ class VpnUtilsTest {
             assertEquals(List.of(keys.publicKey()), VpnUtils.peerPublicKeys(appended, "0_tablet"));
             assertEquals(content, VpnUtils.removePeerBlock(appended, "0_tablet"));
         }
+    }
+
+    @Test
+    public void userConfigHasTheClientAddressAsASingleAddress() {
+        VpnKeys keys = WireGuardKeys.generate();
+        String conf = VpnUtils.generateUserConfig(keys, "10.7.0.5",
+                new VpnServerConfiguration("1.2.3.4", 51820, "serverKey", "8.8.8.8, 8.8.4.4", "wg0", null));
+
+        assertEquals("""
+                [Interface]
+                PrivateKey = %s
+                Address = 10.7.0.5/32
+                DNS = 8.8.8.8, 8.8.4.4
+
+                [Peer]
+                PublicKey = serverKey
+                PresharedKey = %s
+                Endpoint = 1.2.3.4:51820
+                AllowedIPs = 0.0.0.0/0
+                PersistentKeepalive = 25
+                """.formatted(keys.privateKey(), keys.presharedKey()), conf);
     }
 }
