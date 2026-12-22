@@ -13,13 +13,22 @@ Browser ──HTTPS──> Cloudflare Tunnel / reverse proxy ──HTTP──> W
                                                              VpnConfigService ──> PrincipalService ──> RocksDB (PrincipalDB)
                                                                   │
                                                                   ▼
-                                                             VpnService ──> wg0.conf + wg-quick
+                                                             VpnService ──> wg0.conf + wg set (WireGuardCli)
 ```
 
 - **Storage**: the principal DB of the bot. Each principal (a former Telegram user, or `web`) holds a list of `{name, content}` configurations. New configurations are owned by the synthetic principal `web` (id `0`). The bot's other DBs (states, handlers) are no longer used and are left on disk untouched.
 - **Peers**: every configuration has a block in `wg0.conf` between `# BEGIN_PEER <ownerId>_<name>` and `# END_PEER <ownerId>_<name>`, the same naming as the bot used.
+- **Applying changes**: a change goes both to `wg0.conf`, so that it survives a restart, and to the running interface with `wg set`, so the interface is never restarted and other users stay connected:
+  - add: `wg set wg0 peer <public key> preshared-key <file> allowed-ips <ip>/32`. The preshared key is never put on a command line (command lines are logged and visible to other processes): it is written to a file created with mode `0600` next to `wg0.conf`, and deleted as soon as `wg` returns (only a crash in between can leave a `wg-psk-*.tmp` there; delete it);
+  - delete: `wg set wg0 peer <public key> remove` for every public key in the peer's blocks in `wg0.conf` (all blocks of that name) and the key derived from the stored client configuration's private key, each once. So a peer the interface still has is removed even when its block is missing from `wg0.conf`, and removing a peer the interface doesn't have succeeds;
+  - public keys, addresses and the interface name are validated before they go on a command line.
+  - unlike `wg-quick up`, `wg set` adds no routes: client addresses must be inside the interface's subnet (`Address` in `[Interface]`, e.g. `10.7.0.1/24`), which is routed to the interface already.
+- **The interface must be up** for changes: `wg set` fails if it isn't, and then the change fails and nothing is changed. Bring it up (`systemctl start wg-quick@wg0`) and repeat. The app never brings the interface up or down.
 - **Keys**: client keys are generated in the JVM (`WireGuardKeys`): an X25519 key pair from the JDK and a 32 byte preshared key from `SecureRandom`, in the same base64 format as `wg genkey` / `wg pubkey` / `wg genpsk`. No process is started for them, so keys never show up in process arguments or command logs.
-- **Concurrency**: changes are serialized by a lock in `VpnConfigService` (read-modify-write of both the DB and `wg0.conf`). When a configuration can't be saved, its peer is removed again. A delete removes the peer first, so a failure can't leave a forgotten peer with VPN access.
+- **Concurrency**: changes are serialized by a lock in `VpnConfigService` (read-modify-write of both the DB and `wg0.conf`).
+- **Failures**: a failure never restarts the interface or touches other peers.
+  - Add: the peer is written to `wg0.conf`, then added to the interface. If `wg set` fails, the previous `wg0.conf` is put back and the peer is removed from the interface in case it was added partly. When the configuration can't be saved in the DB, its peer is deleted again.
+  - Delete: the peer is removed from the interface, then from `wg0.conf`, then the configuration from the DB. If the interface can't be changed, nothing is. If `wg0.conf` can't be written, the peer already has no access but would get it back on a restart of the interface: the delete fails, the configuration stays listed, and deleting it again finishes the job. So a failed delete can't leave a forgotten peer with VPN access.
 
 ### Web API
 
@@ -55,7 +64,7 @@ Properties are read from the files given in `-Dinstance.conf` (separated by `;`)
 | Property | Default | Description |
 |----------|---------|-------------|
 | `VPN_CONFIGURATION_FILE` | | Server configuration, e.g. `/etc/wireguard/wg0.conf` |
-| `VPN_INTERFACE` | `wg0` | Interface restarted after a change |
+| `VPN_INTERFACE` | `wg0` | Running interface changed with `wg set` (15 characters at most: letters, digits, `_=+.-`) |
 | `VPN_PORT` | `80` | Endpoint port written to client configurations |
 | `VPN_PUBLIC_KEY`, `SERVER_PUBLIC_IP` | | Server public key and address for client configurations |
 | `VPN_MIN_CLIENT_IP` | `10.7.0.1` | Client addresses are allocated after it |
@@ -75,7 +84,7 @@ Logging uses Logback through Spring Boot. Pass a configuration with `-Dlogging.c
 
 ## Build and run locally
 
-Requires JDK 25 (Gradle picks it through the toolchain, whatever JVM runs Gradle) and Linux with `wg-quick` for real changes.
+Requires JDK 25 (Gradle picks it through the toolchain, whatever JVM runs Gradle) and Linux with `wg` (wireguard-tools) and the interface up for real changes.
 
 ```bash
 ./gradlew build        # tests + build/libs/wireguard-vpn.jar and wireguard-vpn-console.jar
@@ -123,7 +132,7 @@ The deploy runs these steps:
 4. Writes the systemd unit, then stops the service gracefully (SIGTERM; Spring closes RocksDB) and archives the data directory to `$REMOTE_DIR/backups/data-<time>.tar.gz` (the last 10 are kept).
 5. Swaps the jar, keeping the previous one as `wireguard-vpn.jar.prev`, and starts the service. It then waits until the page answers, and shows the journal and log tail if it doesn't.
 
-The service runs as root (it edits `/etc/wireguard` and runs `wg-quick`), like `vpn-bot.service`, with `WorkingDirectory=$REMOTE_DIR`, `Restart=on-failure` and `RestartPreventExitStatus=77`.
+The service runs as root (it edits `/etc/wireguard` and runs `wg set`; it never runs `wg-quick`), like `vpn-bot.service`, with `WorkingDirectory=$REMOTE_DIR`, `Restart=on-failure` and `RestartPreventExitStatus=77`.
 
 To go back to the bot: `systemctl disable --now wireguard-vpn && systemctl enable --now vpn-bot`.
 
@@ -160,10 +169,10 @@ src/main/java/com/dskroba/vpn/
 ├── console/                # console client
 ├── principal/              # principal entity, repository, service (RocksDB JSON)
 ├── property/               # @ConfigurationProperties records
-├── service/                # VpnService (wg0.conf, wg-quick), VpnConfigService (configs)
+├── service/                # VpnService (wg0.conf, wg set), VpnConfigService (configs)
 ├── storage/                # RocksDB key-value storage
 ├── web/                    # WebServer, AuthService, FailedLoginCounter
-└── utils/                  # IP allocation, peer blocks, QR codes, key generation, process execution
+└── utils/                  # IP allocation, peer blocks, QR codes, key generation, wg commands, process execution
 src/main/resources/web/     # index.html, app.js, app.css
 devops/                     # deploy.sh, deploy-remote.sh, logback template, example properties
 ```

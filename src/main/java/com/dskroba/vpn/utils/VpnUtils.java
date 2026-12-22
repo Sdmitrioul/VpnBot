@@ -25,6 +25,8 @@ public final class VpnUtils {
 
     private static final Pattern ALLOWED_IPS_PATTERN =
             Pattern.compile("AllowedIPs\\s*=\\s*(\\d+\\.\\d+\\.\\d+\\.\\d+)");
+    private static final Pattern PRIVATE_KEY_PATTERN = Pattern.compile("(?mi)^\\s*PrivateKey\\s*=\\s*(\\S+)\\s*$");
+    private static final Pattern PUBLIC_KEY_PATTERN = Pattern.compile("(?i)PublicKey\\s*=\\s*(\\S*)");
     private static final Map<EncodeHintType, Object> ENCODER_HINTS = Map.of(
             EncodeHintType.ERROR_CORRECTION, ErrorCorrectionLevel.M,
             EncodeHintType.MARGIN, 2);
@@ -64,6 +66,88 @@ public final class VpnUtils {
             return Optional.of(longToIp(i));
         }
         return Optional.empty();
+    }
+
+    /**
+     * Public keys of the peer blocks named {@code name}, between {@code # BEGIN_PEER <name>} and
+     * {@code # END_PEER <name>}: normally one, none when there is no such block. The keys are returned as written,
+     * not validated.
+     *
+     * @throws CustomException when a block isn't closed, is nested, or doesn't have exactly one {@code PublicKey}:
+     *                         the peer to remove can't be told for sure
+     */
+    public static List<String> peerPublicKeys(String content, String name) {
+        String beginMarker = beginPeerMarker(name);
+        String endMarker = endPeerMarker(name);
+        List<String> keys = new ArrayList<>();
+        boolean inBlock = false;
+        String key = null;
+        for (String line : content.split("\\R")) {
+            String trimmed = line.trim();
+            if (trimmed.equals(beginMarker)) {
+                if (inBlock) {
+                    throw new CustomException("Peer block " + name + " is opened twice without " + endMarker);
+                }
+                inBlock = true;
+                key = null;
+            } else if (trimmed.equals(endMarker)) {
+                if (!inBlock) {
+                    throw new CustomException("Peer block " + name + " is closed without " + beginMarker);
+                }
+                if (key == null) {
+                    throw new CustomException("Peer block " + name + " has no PublicKey");
+                }
+                keys.add(key);
+                inBlock = false;
+            } else if (inBlock) {
+                Matcher matcher = PUBLIC_KEY_PATTERN.matcher(trimmed);
+                if (matcher.matches()) {
+                    if (key != null) {
+                        throw new CustomException("Peer block " + name + " has more than one PublicKey");
+                    }
+                    key = matcher.group(1);
+                }
+            }
+        }
+        if (inBlock) {
+            throw new CustomException("Peer block " + name + " has no " + endMarker);
+        }
+        return keys;
+    }
+
+    /**
+     * The public key of a client configuration, derived from its {@code PrivateKey}.
+     *
+     * @return empty when the configuration has no {@code PrivateKey} or it isn't a base64 32 byte key
+     */
+    public static Optional<String> clientPublicKey(String clientConfiguration) {
+        if (clientConfiguration == null) {
+            return Optional.empty();
+        }
+        Matcher matcher = PRIVATE_KEY_PATTERN.matcher(clientConfiguration);
+        if (!matcher.find()) {
+            return Optional.empty();
+        }
+        byte[] privateKey = null;
+        byte[] publicKey = null;
+        try {
+            privateKey = Base64.getDecoder().decode(matcher.group(1));
+            if (privateKey.length != WireGuardKeys.KEY_LENGTH) {
+                return Optional.empty();
+            }
+            publicKey = WireGuardKeys.publicKey(privateKey);
+            return Optional.of(Base64.getEncoder().encodeToString(publicKey));
+        } catch (IllegalArgumentException e) {
+            // not base64; the message would not carry the key, but there is nothing useful in it either
+            return Optional.empty();
+        } finally {
+            if (privateKey != null) {
+                Arrays.fill(privateKey, (byte) 0);
+            }
+            if (publicKey != null) {
+                Arrays.fill(publicKey, (byte) 0);
+            }
+        }
     }
 
     public static String removePeerBlock(String content, String name) {

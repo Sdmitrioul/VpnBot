@@ -7,10 +7,13 @@ import com.dskroba.vpn.service.VpnConfigService.ConfigException;
 import com.dskroba.vpn.testing.Fakes.FakeVpnService;
 import com.dskroba.vpn.testing.Fakes.InMemoryPrincipalService;
 import com.dskroba.vpn.type.UserVpnConfiguration;
+import com.dskroba.vpn.type.VpnKeys;
+import com.dskroba.vpn.utils.WireGuardKeys;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -87,6 +90,45 @@ class VpnConfigServiceTest {
         assertSame(failure, assertThrows(RuntimeException.class, () -> service.create("iphone")));
         assertEquals(List.of(), vpn.peers);
         assertEquals(List.of("0_iphone"), vpn.deleted);
+        assertEquals(List.of(Set.of(vpn.publicKeys.get("0_iphone"))), vpn.deletedKeys);
+    }
+
+    @Test
+    void keepsTheSaveFailureWhenThePeerCantBeRemovedEither() {
+        RuntimeException failure = new RuntimeException("disk is full");
+        RuntimeException deleteFailure = new RuntimeException("wg failed");
+        principals.failOnSave = failure;
+        vpn.failOnDelete = deleteFailure;
+
+        RuntimeException e = assertThrows(RuntimeException.class, () -> service.create("iphone"));
+
+        assertSame(failure, e);
+        assertArrayEquals(new Throwable[]{deleteFailure}, e.getSuppressed());
+    }
+
+    @Test
+    void deletePassesThePublicKeyOfTheStoredConfig() {
+        service.create("iphone");
+        principals.savePrincipal(telegramPrincipal(42L, "alice", "laptop", "10.7.0.9"));
+
+        service.delete(0, "iphone");
+        service.delete(42, "laptop");
+
+        assertEquals(List.of("0_iphone", "42_laptop"), vpn.deleted);
+        // the laptop's stored PrivateKey isn't a key: its peer is found in the server configuration only
+        assertEquals(List.of(Set.of(vpn.publicKeys.get("0_iphone")), Set.of()), vpn.deletedKeys);
+    }
+
+    @Test
+    void peerPublicKeyOfStoredConfigs() {
+        VpnKeys keys = WireGuardKeys.generate();
+        byte[] conf = "[Interface]\nPrivateKey = %s\nAddress = 10.7.0.2/24\n".formatted(keys.privateKey())
+                .getBytes(StandardCharsets.UTF_8);
+
+        assertEquals(Set.of(keys.publicKey()), VpnConfigService.peerPublicKeys(new UserVpnConfiguration("a", conf)));
+        assertEquals(Set.of(), VpnConfigService.peerPublicKeys(new UserVpnConfiguration("a", null)));
+        assertEquals(Set.of(), VpnConfigService.peerPublicKeys(new UserVpnConfiguration("a",
+                "[Interface]\nAddress = 10.7.0.2/24\n".getBytes(StandardCharsets.UTF_8))));
     }
 
     @Test

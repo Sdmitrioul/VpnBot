@@ -31,7 +31,8 @@ public final class ExecUtils {
     private static final Duration OUTPUT_DRAIN_TIMEOUT = Duration.ofSeconds(5);
 
     /**
-     * Runs a command, e.g. {@code wg-quick up wg0}. Its arguments and output are logged, so they must not carry secrets.
+     * Runs a command, e.g. {@code wg set wg0 peer <public key> remove}. Its arguments and output are logged,
+     * so they must not carry secrets.
      *
      * @return its standard output and standard error, merged
      */

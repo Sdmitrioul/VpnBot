@@ -15,6 +15,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Matcher;
@@ -84,7 +85,13 @@ public class VpnConfigService {
                 principalService.savePrincipal(owner.toBuilder().addVpnConfiguration(configuration).build());
             } catch (RuntimeException e) {
                 log.error("Unable to save config '{}', removing peer {} from the server configuration", name, peerName, e);
-                vpnService.deleteUserConfig(peerName);
+                try {
+                    vpnService.deleteUserConfig(peerName, peerPublicKeys(configuration));
+                } catch (RuntimeException deleteFailure) {
+                    log.error("Unable to remove peer {} of the unsaved config '{}', remove it by hand",
+                            peerName, name, deleteFailure);
+                    e.addSuppressed(deleteFailure);
+                }
                 throw e;
             }
             log.info("Config '{}' created, peer {}", name, peerName);
@@ -102,15 +109,40 @@ public class VpnConfigService {
         updateLock.lock();
         try {
             Principal owner = principalService.getPrincipal(ownerId);
-            if (owner == null || find(owner, name).isEmpty()) {
-                throw new ConfigException(ConfigException.Reason.NOT_FOUND, "Config '%s' is not found".formatted(name));
-            }
+            UserVpnConfiguration configuration = Optional.ofNullable(owner)
+                    .flatMap(principal -> find(principal, name))
+                    .orElseThrow(() -> new ConfigException(ConfigException.Reason.NOT_FOUND,
+                            "Config '%s' is not found".formatted(name)));
             String peerName = configurationName(owner.key(), name);
-            vpnService.deleteUserConfig(peerName);
+            vpnService.deleteUserConfig(peerName, peerPublicKeys(configuration));
             principalService.savePrincipal(owner.toBuilder().removeVpnConfiguration(name).build());
             log.info("Config '{}' of @{} deleted, peer {}", name, owner.key().telegramHandle(), peerName);
         } finally {
             updateLock.unlock();
+        }
+    }
+
+    /**
+     * The public key of a stored configuration's peer, so that the peer is removed from the interface even when its
+     * block is missing from the server configuration file. The only place that knows where it comes from: now
+     * derived from the stored private key.
+     *
+     * @return empty when it can't be told: the peer is then removed by the keys in the server configuration file only
+     */
+    static Set<String> peerPublicKeys(UserVpnConfiguration configuration) {
+        try {
+            Optional<String> publicKey = VpnUtils.clientPublicKey(configuration.content() == null ? null
+                    : new String(configuration.content(), StandardCharsets.UTF_8));
+            if (publicKey.isEmpty()) {
+                log.warn("Config '{}' has no valid PrivateKey, its peer is found in the server configuration only",
+                        configuration.name());
+            }
+            return publicKey.map(Set::of).orElse(Set.of());
+        } catch (RuntimeException e) {
+            // no cause logged: it is about the private key
+            log.warn("Unable to derive the public key of config '{}', its peer is found in the server configuration "
+                    + "only: {}", configuration.name(), e.getClass().getSimpleName());
+            return Set.of();
         }
     }
 

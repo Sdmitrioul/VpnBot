@@ -7,6 +7,7 @@ import com.dskroba.vpn.testing.Fakes;
 import com.dskroba.vpn.testing.Fakes.FakeVpnService;
 import com.dskroba.vpn.testing.Fakes.InMemoryPrincipalService;
 import com.dskroba.vpn.type.UserVpnConfiguration;
+import com.dskroba.vpn.utils.VpnUtils;
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
@@ -26,6 +27,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -121,7 +123,7 @@ class WebServerTest {
         assertEquals("iphone", config.get("name").getAsString());
         assertEquals(0, config.get("ownerId").getAsLong());
         assertEquals("iphone.conf", config.get("confFileName").getAsString());
-        assertTrue(config.get("conf").getAsString().contains("PrivateKey = private-0_iphone"));
+        assertEquals(Optional.of(vpn.publicKeys.get("0_iphone")), VpnUtils.clientPublicKey(config.get("conf").getAsString()));
         assertArrayEquals(Fakes.PNG, Base64.getDecoder().decode(config.get("pngBase64").getAsString()));
 
         JsonArray list = gson.fromJson(send(get("/api/configs").header("Cookie", session)).body(), JsonArray.class);
