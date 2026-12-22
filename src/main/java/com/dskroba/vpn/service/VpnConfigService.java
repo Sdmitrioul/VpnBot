@@ -7,12 +7,15 @@ import com.dskroba.vpn.principal.PrincipalService;
 import com.dskroba.vpn.principal.TelegramId;
 import com.dskroba.vpn.type.UserVpnConfiguration;
 import com.dskroba.vpn.utils.VpnUtils;
+import com.dskroba.vpn.utils.WireGuardCli;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -46,13 +49,123 @@ public class VpnConfigService {
         this.vpnService = vpnService;
     }
 
-    public List<ConfigSummary> list() {
-        return principalService.getAllPrincipals().stream()
+    /**
+     * The stored configurations, each with its peer's latest handshake and transfer on the running interface. When
+     * the interface can't be read (e.g. it is down, or {@code wg} is missing), the configurations are still listed,
+     * without them.
+     */
+    public ConfigList list() {
+        Map<String, WireGuardCli.PeerActivity> activity;
+        try {
+            activity = vpnService.livePeerActivity();
+        } catch (RuntimeException e) {
+            log.warn("Live status of {} is unavailable: {}", vpnService.vpnInterface(), e.toString());
+            activity = null;
+        }
+        Map<String, WireGuardCli.PeerActivity> live = activity;
+        List<ListedConfig> configs = principalService.getAllPrincipals().stream()
                 .flatMap(principal -> configurations(principal).stream()
-                        .map(configuration -> summary(principal, configuration)))
-                .sorted(Comparator.comparing(ConfigSummary::owner, Comparator.nullsLast(Comparator.naturalOrder()))
-                        .thenComparing(ConfigSummary::name))
+                        .map(configuration -> new ListedConfig(summary(principal, configuration),
+                                activity(live, configuration))))
+                .sorted(Comparator.comparing((ListedConfig config) -> config.summary().owner(),
+                                Comparator.nullsLast(Comparator.naturalOrder()))
+                        .thenComparing(config -> config.summary().name()))
                 .toList();
+        return new ConfigList(configs, live != null);
+    }
+
+    /**
+     * @return {@code null} when the live state is unavailable or the configuration's public key can't be told,
+     * {@link Activity#NOT_LIVE} when the interface doesn't have the peer
+     */
+    private static Activity activity(Map<String, WireGuardCli.PeerActivity> live, UserVpnConfiguration configuration) {
+        if (live == null) {
+            return null;
+        }
+        Optional<String> publicKey = derivedPublicKey(configuration);
+        if (publicKey.isEmpty()) {
+            return null;
+        }
+        WireGuardCli.PeerActivity peer = live.get(publicKey.get());
+        return peer == null ? Activity.NOT_LIVE
+                : new Activity(true, peer.latestHandshake(), peer.rxBytes(), peer.txBytes());
+    }
+
+    /**
+     * Compares the stored configurations, the peers of the server configuration file and the peers of the running
+     * interface ({@link Reconciliation}). Read-only. When the file or the interface can't be read, the others are
+     * still compared and the report says so.
+     */
+    public Reconciliation.Report reconcile() {
+        updateLock.lock();
+        try {
+            List<Reconciliation.DbPeer> db = principalService.getAllPrincipals().stream()
+                    .flatMap(principal -> configurations(principal).stream()
+                            .map(configuration -> new Reconciliation.DbPeer(principal.id(),
+                                    principal.key().telegramHandle(), configuration.name(),
+                                    configurationName(principal.key(), configuration.name()),
+                                    derivedPublicKey(configuration).orElse(null), address(configuration.content()))))
+                    .toList();
+            List<VpnUtils.ServerPeer> file;
+            try {
+                file = vpnService.serverPeers();
+            } catch (RuntimeException e) {
+                log.warn("Unable to read the peers of {} for the consistency check: {}",
+                        vpnService.configurationFile(), e.toString());
+                file = null;
+            }
+            Map<String, List<String>> live;
+            try {
+                live = vpnService.liveAllowedIps();
+            } catch (RuntimeException e) {
+                log.warn("Live status of {} is unavailable for the consistency check: {}",
+                        vpnService.vpnInterface(), e.toString());
+                live = null;
+            }
+            Path fileName = vpnService.configurationFile().getFileName();
+            return Reconciliation.compare(vpnService.vpnInterface(),
+                    fileName == null ? vpnService.configurationFile().toString() : fileName.toString(),
+                    db, file, live);
+        } finally {
+            updateLock.unlock();
+        }
+    }
+
+    /**
+     * Logs the {@link #reconcile()} report: a warning with every difference when there are any. Never throws, so that
+     * the check can't keep the app from starting.
+     */
+    public void logReconciliation() {
+        try {
+            Reconciliation.Report report = reconcile();
+            if (report.consistent()) {
+                log.info("Consistency check: the DB ({} configs), {} and {} agree", report.dbPeers(),
+                        report.fileName(), report.vpnInterface());
+                return;
+            }
+            StringBuilder summary = new StringBuilder();
+            if (!report.fileAvailable()) {
+                summary.append("\n  ").append(report.fileName()).append(" is unavailable, see the log above");
+            }
+            if (!report.liveAvailable()) {
+                summary.append("\n  live status of ").append(report.vpnInterface()).append(" is unavailable");
+            }
+            for (Reconciliation.Difference difference : report.differences()) {
+                summary.append("\n  ").append(difference.kind());
+                if (difference.name() != null) {
+                    summary.append(' ').append(difference.ownerId() == null ? "" : difference.ownerId() + "_")
+                            .append(difference.name());
+                }
+                if (difference.publicKey() != null) {
+                    summary.append(" [").append(difference.publicKey()).append(']');
+                }
+                summary.append(": ").append(difference.message());
+            }
+            log.warn("Consistency check: {} difference(s) between the DB, {} and {}, nothing is changed:{}",
+                    report.differences().size(), report.fileName(), report.vpnInterface(), summary);
+        } catch (RuntimeException e) {
+            log.warn("Consistency check failed", e);
+        }
     }
 
     public ConfigDetails get(long ownerId, String name) {
@@ -146,6 +259,18 @@ public class VpnConfigService {
         }
     }
 
+    /**
+     * The public key derived from the stored private key, without logging: for listings.
+     */
+    private static Optional<String> derivedPublicKey(UserVpnConfiguration configuration) {
+        try {
+            return VpnUtils.clientPublicKey(configuration.content() == null ? null
+                    : new String(configuration.content(), StandardCharsets.UTF_8));
+        } catch (RuntimeException e) {
+            return Optional.empty();
+        }
+    }
+
     private static void validateName(String name) {
         if (!VpnUtils.isValidConfigurationName(name)) {
             throw new ConfigException(ConfigException.Reason.INVALID,
@@ -189,6 +314,27 @@ public class VpnConfigService {
     }
 
     public record ConfigSummary(long ownerId, String owner, String name, String address) {
+    }
+
+    /**
+     * @param liveAvailable whether the running interface could be read
+     */
+    public record ConfigList(List<ListedConfig> configs, boolean liveAvailable) {
+    }
+
+    /**
+     * @param activity {@code null} when unknown: the running interface can't be read, or the configuration's public
+     *                 key can't be told
+     */
+    public record ListedConfig(ConfigSummary summary, Activity activity) {
+    }
+
+    /**
+     * @param live          whether the running interface has the peer
+     * @param lastHandshake seconds since the epoch, {@code 0} when it never had one; {@code null} when not live
+     */
+    public record Activity(boolean live, Long lastHandshake, Long rxBytes, Long txBytes) {
+        public static final Activity NOT_LIVE = new Activity(false, null, null, null);
     }
 
     public record ConfigDetails(ConfigSummary summary, byte[] conf, byte[] png) {

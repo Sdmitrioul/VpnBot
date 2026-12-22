@@ -249,4 +249,20 @@ class ClientAddressAllocatorTest {
         }
         return result;
     }
+
+    @Test
+    void addressesOfPeersOnlyOnTheRunningInterfaceAreTaken() {
+        String content = SERVER + peers("10.7.0.2/32");
+
+        assertEquals("10.7.0.3", ClientAddressAllocator.nextClientIp(content, null, List.of()));
+        assertEquals("10.7.0.5", ClientAddressAllocator.nextClientIp(content, null,
+                List.of("10.7.0.2/32", "10.7.0.3/32", "10.7.0.4/32")), "the file's and the interface's");
+        assertEquals("10.7.0.3", ClientAddressAllocator.nextClientIp(content, null,
+                List.of("fd00::3/128", "0.0.0.0/0", "10.7.0.0/24", "192.168.1.3/32")), "IPv6 and routes ignored");
+        assertEquals("10.7.0.8", ClientAddressAllocator.nextClientIp(content, null, List.of("10.7.0.0/29")),
+                "a range inside the subnet");
+        CustomException e = assertThrows(CustomException.class,
+                () -> ClientAddressAllocator.nextClientIp(content, null, List.of("10.7.0.999/32")));
+        assertTrue(e.getMessage().contains("on the running interface"), e.getMessage());
+    }
 }

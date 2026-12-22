@@ -35,6 +35,8 @@ public final class VpnUtils {
      */
     private static final Pattern LINE_TERMINATOR = Pattern.compile("\\r\\n|\\n|\\r");
     private static final Pattern PUBLIC_KEY_PATTERN = Pattern.compile("(?i)PublicKey\\s*=\\s*(\\S*)");
+    private static final Pattern WHITESPACE = Pattern.compile("\\s+");
+    private static final Pattern LIST_SEPARATOR = Pattern.compile("[,\\s]+");
     private static final Map<EncodeHintType, Object> ENCODER_HINTS = Map.of(
             EncodeHintType.ERROR_CORRECTION, ErrorCorrectionLevel.M,
             EncodeHintType.MARGIN, 2);
@@ -71,6 +73,61 @@ public final class VpnUtils {
             keys.add(key);
         }
         return keys;
+    }
+
+    /**
+     * Every {@code [Peer]} section of the server configuration, in file order, whether it is inside a
+     * {@code BEGIN_PEER} block or not. Only its public key and allowed IPs are read: never its preshared key.
+     * The file is read the way {@code wg} reads it: anything after {@code #} is a comment, section names and keys are
+     * case-insensitive, and {@code AllowedIPs} is a list separated by commas and/or spaces, which may be repeated.
+     *
+     * @throws CustomException when the peer blocks are broken ({@link #validatePeerBlocks(String)})
+     */
+    public static List<ServerPeer> serverPeers(String content) {
+        List<Line> lines = lines(content);
+        String[] blockOfLine = new String[lines.size()];
+        for (PeerBlock block : peerBlocks(lines)) {
+            Arrays.fill(blockOfLine, block.begin(), block.end() + 1, block.name());
+        }
+        List<ServerPeer> peers = new ArrayList<>();
+        String blockName = null;
+        String publicKey = null;
+        List<String> allowedIps = null;
+        for (int i = 0; i < lines.size(); i++) {
+            String line = lines.get(i).text();
+            int comment = line.indexOf('#');
+            String text = (comment < 0 ? line : line.substring(0, comment)).trim();
+            if (text.startsWith("[")) {
+                if (allowedIps != null) {
+                    peers.add(new ServerPeer(blockName, publicKey, List.copyOf(allowedIps)));
+                }
+                boolean peer = WHITESPACE.matcher(text).replaceAll("").equalsIgnoreCase("[Peer]");
+                blockName = peer ? blockOfLine[i] : null;
+                publicKey = null;
+                allowedIps = peer ? new ArrayList<>() : null;
+                continue;
+            }
+            int equals = text.indexOf('=');
+            if (allowedIps == null || equals < 0) {
+                continue;
+            }
+            String key = WHITESPACE.matcher(text.substring(0, equals)).replaceAll("");
+            String value = text.substring(equals + 1).trim();
+            if (key.equalsIgnoreCase("PublicKey")) {
+                // like wg, the last one counts
+                publicKey = value;
+            } else if (key.equalsIgnoreCase("AllowedIPs")) {
+                for (String entry : LIST_SEPARATOR.split(value)) {
+                    if (!entry.isEmpty()) {
+                        allowedIps.add(entry);
+                    }
+                }
+            }
+        }
+        if (allowedIps != null) {
+            peers.add(new ServerPeer(blockName, publicKey, List.copyOf(allowedIps)));
+        }
+        return peers;
     }
 
     /**
@@ -330,6 +387,17 @@ public final class VpnUtils {
                     .formatted(BEGIN_PEER, openName, openLine + 1, END_PEER));
         }
         return blocks;
+    }
+
+    /**
+     * A {@code [Peer]} section of the server configuration.
+     *
+     * @param blockName  the name of the {@code BEGIN_PEER} block around its {@code [Peer]} line, {@code null} when it
+     *                   is outside any block
+     * @param publicKey  as written, not validated; {@code null} when there is none (an empty string when it is empty)
+     * @param allowedIps as written, e.g. {@code 10.7.0.2/32}
+     */
+    public record ServerPeer(String blockName, String publicKey, List<String> allowedIps) {
     }
 
     private record Line(String text, String terminator) {

@@ -1,12 +1,14 @@
 package com.dskroba.vpn.utils;
 
 import com.dskroba.vpn.utils.ExecUtils.CommandException;
+import com.dskroba.vpn.testing.LogCapture;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -55,5 +57,28 @@ class ExecUtilsTest {
         CommandException e = assertTimeoutPreemptively(Duration.ofSeconds(10), () -> assertThrows(CommandException.class,
                 () -> ExecUtils.exec(List.of("sh", "-c", "sleep 30; true"), Duration.ofMillis(200))));
         assertTrue(e.getMessage().contains("timed out"), e.getMessage());
+    }
+
+    @Test
+    public void quietlyRunCommandsKeepTheirOutputOutOfLogsAndErrors() {
+        // the output joins two arguments: it is in the output but not in the arguments, which are logged
+        String first = "secret-";
+        String second = "value-" + System.nanoTime();
+        String secret = first + second;
+        try (LogCapture logs = new LogCapture()) {
+            assertEquals(secret + "\n", ExecUtils.execQuietly("sh", "-c", "echo \"$0$1\"", first, second));
+
+            CommandException e = assertThrows(CommandException.class, () -> ExecUtils.execQuietly(
+                    "sh", "-c", "echo \"$0$1\"; echo \"$0$1\" >&2; exit 4", first, second));
+            assertTrue(e.getMessage().contains("code 4"), e.getMessage());
+            assertFalse(e.getMessage().contains(secret), e.getMessage());
+
+            assertFalse(logs.events().isEmpty(), "the commands are logged");
+            assertFalse(logs.text().contains(secret), logs.text());
+        }
+        try (LogCapture logs = new LogCapture()) {
+            ExecUtils.exec("sh", "-c", "echo \"$0$1\"", first, second);
+            assertTrue(logs.text().contains(secret), "exec logs the output, so the capture works: " + logs.text());
+        }
     }
 }

@@ -8,15 +8,23 @@ import com.dskroba.vpn.testing.Fakes.FakeVpnService;
 import com.dskroba.vpn.testing.Fakes.InMemoryPrincipalService;
 import com.dskroba.vpn.type.UserVpnConfiguration;
 import com.dskroba.vpn.type.VpnKeys;
+import com.dskroba.vpn.exception.CustomException;
+import com.dskroba.vpn.testing.LogCapture;
+import com.dskroba.vpn.utils.ExecUtils;
+import com.dskroba.vpn.utils.VpnUtils;
+import com.dskroba.vpn.utils.WireGuardCli;
 import com.dskroba.vpn.utils.WireGuardKeys;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -45,7 +53,7 @@ class VpnConfigServiceTest {
 
         assertEquals(List.of(
                 new VpnConfigService.ConfigSummary(42, "alice", "laptop", "10.7.0.9"),
-                new VpnConfigService.ConfigSummary(0, "web", "iphone", "10.7.0.2")), service.list());
+                new VpnConfigService.ConfigSummary(0, "web", "iphone", "10.7.0.2")), summaries());
     }
 
     @Test
@@ -57,7 +65,7 @@ class VpnConfigServiceTest {
                 """;
         principals.savePrincipal(new PrincipalConverter().parse(stored));
 
-        assertEquals(List.of(new VpnConfigService.ConfigSummary(42, "alice", "laptop", "10.7.0.5")), service.list());
+        assertEquals(List.of(new VpnConfigService.ConfigSummary(42, "alice", "laptop", "10.7.0.5")), summaries());
     }
 
     @Test
@@ -79,7 +87,7 @@ class VpnConfigServiceTest {
 
         service.create("iphone");
 
-        assertEquals(2, service.list().size());
+        assertEquals(2, summaries().size());
     }
 
     @Test
@@ -151,7 +159,7 @@ class VpnConfigServiceTest {
         service.delete(42, "laptop");
 
         assertEquals(List.of("42_laptop"), vpn.deleted);
-        assertEquals(List.of("iphone"), service.list().stream().map(VpnConfigService.ConfigSummary::name).toList());
+        assertEquals(List.of("iphone"), summaries().stream().map(VpnConfigService.ConfigSummary::name).toList());
         assertReason(ConfigException.Reason.NOT_FOUND, () -> service.delete(42, "laptop"));
     }
 
@@ -159,6 +167,114 @@ class VpnConfigServiceTest {
     void addressIsNullWhenMissing() {
         assertNull(VpnConfigService.address("[Interface]\nPrivateKey = x\n".getBytes(StandardCharsets.UTF_8)));
         assertNull(VpnConfigService.address(null));
+    }
+
+    @Test
+    void listsTheLiveActivityOfEachConfig() {
+        service.create("iphone");
+        service.create("laptop");
+        principals.savePrincipal(telegramPrincipal(42L, "alice", "old", "10.7.0.9"));
+        vpn.liveActivity.put(vpn.publicKeys.get("0_iphone"), new WireGuardCli.PeerActivity(1766400000L, 100, 200));
+
+        VpnConfigService.ConfigList list = service.list();
+
+        assertTrue(list.liveAvailable());
+        assertEquals(List.of("old", "iphone", "laptop"),
+                list.configs().stream().map(config -> config.summary().name()).toList());
+        assertNull(list.configs().get(0).activity(), "no valid PrivateKey stored: its peer can't be told");
+        assertEquals(new VpnConfigService.Activity(true, 1766400000L, 100L, 200L), list.configs().get(1).activity());
+        assertEquals(VpnConfigService.Activity.NOT_LIVE, list.configs().get(2).activity());
+    }
+
+    @Test
+    void listsConfigsWithoutLiveActivityWhenTheInterfaceCantBeRead() {
+        service.create("iphone");
+        vpn.liveFailure = new ExecUtils.CommandException("Command exited with code 1: [wg, show, wg0, transfer]");
+
+        VpnConfigService.ConfigList list = service.list();
+
+        assertFalse(list.liveAvailable());
+        assertEquals(1, list.configs().size());
+        assertNull(list.configs().getFirst().activity());
+    }
+
+    @Test
+    void reconcilesTheDbTheFileAndTheInterface() {
+        service.create("iphone");
+        service.create("laptop");
+        String iphone = vpn.publicKeys.get("0_iphone");
+        String laptop = vpn.publicKeys.get("0_laptop");
+        String legacy = WireGuardKeys.generate().publicKey();
+        vpn.serverPeers.add(new VpnUtils.ServerPeer("0_iphone", iphone, List.of("10.7.0.2/32")));
+        vpn.serverPeers.add(new VpnUtils.ServerPeer("phone", legacy, List.of("10.7.0.4/32")));
+        vpn.liveAllowedIps.put(iphone, List.of("10.7.0.2/32"));
+        vpn.liveAllowedIps.put(laptop, List.of("10.7.0.3/32"));
+
+        Reconciliation.Report report = service.reconcile();
+
+        assertEquals("wg0", report.vpnInterface());
+        assertEquals("wg0.conf", report.fileName());
+        assertEquals(List.of(Reconciliation.Kind.MISSING_PEER, Reconciliation.Kind.ORPHAN_PEER),
+                report.differences().stream().map(Reconciliation.Difference::kind).toList());
+        assertEquals("laptop", report.differences().get(0).name());
+        assertEquals("phone", report.differences().get(1).name());
+        assertNull(report.differences().get(1).ownerId(), "a legacy block has no owner");
+    }
+
+    @Test
+    void reconciliationGoesOnWithoutTheFileOrTheInterface() {
+        service.create("iphone");
+        vpn.fileFailure = new CustomException("END_PEER 0_x on line 7 has no BEGIN_PEER before it");
+        vpn.liveFailure = new ExecUtils.CommandException("Command exited with code 1: [wg, show, wg0, allowed-ips]");
+
+        Reconciliation.Report report = service.reconcile();
+
+        assertFalse(report.fileAvailable());
+        assertFalse(report.liveAvailable());
+        assertEquals(List.of(), report.differences(), "nothing to compare the DB with");
+        assertFalse(report.consistent());
+    }
+
+    @Test
+    void startupCheckLogsTheDifferencesAndNeverThrows() {
+        VpnConfigService.ConfigDetails created = service.create("iphone");
+        String privateKey = privateKey(created.conf());
+        try (LogCapture logs = new LogCapture()) {
+            service.logReconciliation();
+
+            String text = logs.text();
+            assertTrue(text.contains("WARN Consistency check: 1 difference(s)"), text);
+            assertTrue(text.contains("MISSING_PEER 0_iphone [" + vpn.publicKeys.get("0_iphone") + "]"), text);
+            assertFalse(text.contains(privateKey), "no private key in the logs");
+        }
+
+        principals.failOnGetAll = new IllegalStateException("RocksDB is closed");
+        try (LogCapture logs = new LogCapture()) {
+            service.logReconciliation();
+
+            assertTrue(logs.text().contains("WARN Consistency check failed"), logs.text());
+        }
+    }
+
+    @Test
+    void startupCheckLogsAConsistentStateAtInfo() {
+        service.create("iphone");
+        String iphone = vpn.publicKeys.get("0_iphone");
+        vpn.serverPeers.add(new VpnUtils.ServerPeer("0_iphone", iphone, List.of("10.7.0.2/32")));
+        vpn.liveAllowedIps.put(iphone, List.of("10.7.0.2/32"));
+        try (LogCapture logs = new LogCapture()) {
+            service.logReconciliation();
+
+            assertTrue(logs.text().contains("INFO Consistency check: the DB (1 configs), wg0.conf and wg0 agree"),
+                    logs.text());
+            assertFalse(logs.text().contains("WARN"), logs.text());
+        }
+    }
+
+    private static String privateKey(byte[] conf) {
+        Matcher matcher = Pattern.compile("PrivateKey = (\\S+)").matcher(new String(conf, StandardCharsets.UTF_8));
+        assertTrue(matcher.find());
+        return matcher.group(1);
     }
 
     private static Principal telegramPrincipal(long id, String handle, String configName, String address) {
@@ -170,5 +286,9 @@ class VpnConfigServiceTest {
 
     private static void assertReason(ConfigException.Reason reason, Runnable action) {
         assertEquals(reason, assertThrows(ConfigException.class, action::run).reason());
+    }
+
+    private List<VpnConfigService.ConfigSummary> summaries() {
+        return service.list().configs().stream().map(VpnConfigService.ListedConfig::summary).toList();
     }
 }

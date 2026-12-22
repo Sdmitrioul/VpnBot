@@ -5,6 +5,7 @@ import com.dskroba.vpn.testing.Fakes.RecordingCommandRunner;
 import com.dskroba.vpn.type.VpnServerConfiguration;
 import com.dskroba.vpn.utils.ExecUtils.CommandException;
 import com.dskroba.vpn.utils.VpnUtils;
+import com.dskroba.vpn.utils.WireGuardCli;
 import com.dskroba.vpn.utils.WireGuardKeys;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -16,6 +17,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -444,6 +446,50 @@ class VpnServiceTest {
         assertTrue(e.getMessage().contains("no IPv4 Address"), e.getMessage());
         assertEquals(List.of(), wg.commands);
         assertEquals(noAddress, Files.readString(configurationFile));
+    }
+
+    @Test
+    void addressesOfPeersOnlyOnTheRunningInterfaceAreNotGiven() throws IOException {
+        // a peer that wg0.conf no longer has, still on the interface: wg set would move its address to the new peer
+        String livePeer = WireGuardKeys.generate().publicKey();
+        wg.quietOutput = command -> command.equals(List.of("wg", "show", "wg0", "allowed-ips"))
+                ? livePeer + "\t10.7.0.2/32\n" : "";
+
+        service.createUserConfiguration("0_iphone");
+
+        assertEquals(List.of(List.of("wg", "show", "wg0", "allowed-ips")), wg.quietCommands);
+        assertEquals("10.7.0.3/32", wg.last().get(8));
+        assertTrue(Files.readString(configurationFile).contains("AllowedIPs = 10.7.0.3/32"));
+    }
+
+    @Test
+    void refusesToAddWhenTheRunningInterfaceCantBeRead() throws IOException {
+        wg.failQuietlyWhen = command -> true;
+
+        CustomException e = assertThrows(CustomException.class, () -> service.createUserConfiguration("0_iphone"));
+
+        assertTrue(e.getMessage().contains("Unable to read the peers of wg0"), e.getMessage());
+        assertEquals(List.of(), wg.commands);
+        assertEquals(SERVER_CONFIGURATION, Files.readString(configurationFile));
+        assertEquals(List.of(configurationFile), filesIn(directory), "no backup or temporary file");
+    }
+
+    @Test
+    void readsTheFilePeersAndTheLiveState() throws IOException {
+        service.createUserConfiguration("0_iphone");
+        String publicKey = VpnUtils.peerPublicKeys(Files.readString(configurationFile), "0_iphone").getFirst();
+        wg.quietOutput = command -> switch (command.getLast()) {
+            case "allowed-ips" -> publicKey + "\t10.7.0.2/32\n";
+            case "latest-handshakes" -> publicKey + "\t0\n";
+            case "transfer" -> publicKey + "\t1\t2\n";
+            default -> throw new AssertionError(command);
+        };
+
+        assertEquals(List.of(new VpnUtils.ServerPeer("0_iphone", publicKey, List.of("10.7.0.2/32"))),
+                service.serverPeers());
+        assertEquals(Map.of(publicKey, List.of("10.7.0.2/32")), service.liveAllowedIps());
+        assertEquals(Map.of(publicKey, new WireGuardCli.PeerActivity(0, 1, 2)),
+                service.livePeerActivity());
     }
 
     @Test

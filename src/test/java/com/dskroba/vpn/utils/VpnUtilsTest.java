@@ -342,4 +342,44 @@ class VpnUtilsTest {
                 PersistentKeepalive = 25
                 """.formatted(keys.privateKey(), keys.presharedKey()), conf);
     }
+
+    @Test
+    public void readsEveryPeerSectionWithItsBlock() {
+        String content = """
+                [Interface]
+                Address = 10.7.0.1/24
+                PrivateKey = <server-private-key>
+
+                # BEGIN_PEER 0_iphone
+                [Peer]
+                PublicKey = <iphone>
+                PresharedKey = <psk-1>
+                AllowedIPs = 10.7.0.2/32
+                # END_PEER 0_iphone
+
+                # BEGIN_PEER phone
+                [ peer ]
+                publickey=<legacy> # a comment
+                AllowedIPs = 10.7.0.3/32, fd00::3/128
+                allowedips = 10.7.5.0/24 10.7.6.0/24
+                # END_PEER phone
+
+                # added by hand
+                [Peer]
+                PublicKey = <first>
+                PublicKey = <manual>
+                AllowedIPs = 10.7.0.4
+
+                [Peer]
+                """;
+
+        assertEquals(List.of(
+                new VpnUtils.ServerPeer("0_iphone", "<iphone>", List.of("10.7.0.2/32")),
+                new VpnUtils.ServerPeer("phone", "<legacy>",
+                        List.of("10.7.0.3/32", "fd00::3/128", "10.7.5.0/24", "10.7.6.0/24")),
+                new VpnUtils.ServerPeer(null, "<manual>", List.of("10.7.0.4")),
+                new VpnUtils.ServerPeer(null, null, List.of())), VpnUtils.serverPeers(content));
+        assertEquals(List.of(), VpnUtils.serverPeers("[Interface]\nAddress = 10.7.0.1/24\n"));
+        assertThrows(CustomException.class, () -> VpnUtils.serverPeers("# BEGIN_PEER a\n[Peer]\n"));
+    }
 }

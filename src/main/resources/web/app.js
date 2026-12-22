@@ -14,6 +14,11 @@ class ApiError extends Error {
 let shown = null;
 
 async function api(method, path, body) {
+    return (await request(method, path, body)).data;
+}
+
+/** @returns {Promise<{data: *, headers: Headers}>} */
+async function request(method, path, body) {
     // X-Requested-With is required by the server for POST and DELETE (CSRF protection)
     const headers = {'X-Requested-With': 'fetch'};
     if (body !== undefined) {
@@ -41,7 +46,7 @@ async function api(method, path, body) {
         }
         throw error;
     }
-    return data;
+    return {data, headers: response.headers};
 }
 
 function configPath(config) {
@@ -81,9 +86,11 @@ function lockedMessage(error) {
 // ---- Configs table ----
 
 async function loadConfigs() {
-    const configs = await api('GET', '/api/configs');
+    const {data: configs, headers} = await request('GET', '/api/configs');
     showApp();
     $('app-error').textContent = '';
+    // the server sends no handshake and transfer when it can't read the running interface
+    $('live-note').hidden = headers.get('X-Live-Status') !== 'unavailable';
     renderConfigs(configs);
 }
 
@@ -99,6 +106,8 @@ function configRow(config) {
         cell(config.name, 'name'),
         cell(config.owner || String(config.ownerId)),
         cell(config.address || '—', 'mono'),
+        handshakeCell(config),
+        transferCell(config),
     );
 
     const view = button('View', 'small', () => withBusy(view, () => viewConfig(config)));
@@ -112,11 +121,64 @@ function configRow(config) {
     return row;
 }
 
-function cell(text, className) {
+function handshakeCell(config) {
+    if (config.live === null || config.live === undefined) {
+        return cell('—', 'activity muted', 'Unknown');
+    }
+    if (!config.live) {
+        return cell('not on interface', 'activity muted', 'The running interface has no peer with this config\'s key');
+    }
+    if (!config.lastHandshake) {
+        return cell('never', 'activity muted', 'No handshake since the interface came up');
+    }
+    return cell(relativeTime(config.lastHandshake), 'activity',
+        new Date(config.lastHandshake * 1000).toLocaleString());
+}
+
+function transferCell(config) {
+    if (!config.live || config.rxBytes === null || config.txBytes === null) {
+        return cell('—', 'activity muted');
+    }
+    return cell(`↓ ${humanBytes(config.rxBytes)} ↑ ${humanBytes(config.txBytes)}`, 'activity',
+        'Received / sent by the server since the interface came up');
+}
+
+/** "just now", "3 min ago", "5 h ago", "2 d ago" for a time in seconds since the epoch */
+function relativeTime(epochSeconds) {
+    const seconds = Math.floor(Date.now() / 1000 - epochSeconds);
+    if (seconds < 60) {
+        return seconds < 10 ? 'just now' : `${Math.max(seconds, 0)} s ago`;
+    }
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) {
+        return `${minutes} min ago`;
+    }
+    const hours = Math.floor(minutes / 60);
+    if (hours < 48) {
+        return `${hours} h ago`;
+    }
+    return `${Math.floor(hours / 24)} d ago`;
+}
+
+function humanBytes(bytes) {
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+    let value = bytes;
+    let unit = 0;
+    while (value >= 1024 && unit < units.length - 1) {
+        value /= 1024;
+        unit++;
+    }
+    return unit === 0 ? `${value} B` : `${value.toFixed(value < 10 ? 1 : 0)} ${units[unit]}`;
+}
+
+function cell(text, className, title) {
     const td = document.createElement('td');
     td.textContent = text;
     if (className) {
         td.className = className;
+    }
+    if (title) {
+        td.title = title;
     }
     return td;
 }
@@ -134,6 +196,81 @@ function reportError(error) {
     if (error.status !== 401) {
         $('app-error').textContent = lockedMessage(error) || error.message;
     }
+}
+
+// ---- Consistency check ----
+
+const DIFFERENCE_LABELS = {
+    ORPHAN_PEER: 'Orphan peer',
+    MISSING_PEER: 'Missing peer',
+    KEY_MISMATCH: 'Key mismatch',
+    NAME_MISMATCH: 'Block name mismatch',
+    ALLOWED_IPS_MISMATCH: 'Allowed IPs mismatch',
+    DUPLICATE: 'Duplicate',
+    INVALID_PEER: 'Invalid peer',
+};
+
+async function checkConsistency() {
+    try {
+        renderConsistency(await api('GET', '/api/reconcile'));
+    } catch (error) {
+        reportError(error);
+    }
+}
+
+/** After a change, an open consistency result would be stale: check again. */
+async function refreshConsistencyIfShown() {
+    if (!$('consistency').hidden) {
+        await checkConsistency();
+    }
+}
+
+function renderConsistency(report) {
+    const notes = [];
+    if (!report.fileAvailable) {
+        notes.push(`${report.fileName} can't be read: see the server logs.`);
+    }
+    if (!report.liveAvailable) {
+        notes.push(`Live status unavailable: ${report.vpnInterface} can't be read, so it isn't compared.`);
+    }
+    $('consistency-notes').textContent = notes.join(' ');
+    const count = report.differences.length;
+    const sources = [`${report.dbPeers} in the DB`];
+    if (report.filePeers !== null) {
+        sources.push(`${report.filePeers} in ${report.fileName}`);
+    }
+    if (report.livePeers !== null) {
+        sources.push(`${report.livePeers} on ${report.vpnInterface}`);
+    }
+    $('consistency-summary').textContent = (count === 0
+        ? 'No differences found'
+        : `${count} difference${count === 1 ? '' : 's'} found`) + ` (peers: ${sources.join(', ')}).`;
+    $('consistency-differences').replaceChildren(...report.differences.map(differenceItem));
+    $('consistency').hidden = false;
+}
+
+function differenceItem(difference) {
+    const item = document.createElement('li');
+    const kind = document.createElement('span');
+    kind.className = 'kind';
+    kind.textContent = DIFFERENCE_LABELS[difference.kind] || difference.kind;
+    item.append(kind);
+    const who = [difference.name, difference.owner || (difference.ownerId === null ? null : `owner ${difference.ownerId}`)]
+        .filter((part) => part !== null && part !== undefined && part !== '');
+    if (who.length > 0) {
+        const name = document.createElement('span');
+        name.className = 'name';
+        name.textContent = `${who.join(' · ')}: `;
+        item.append(name);
+    }
+    item.append(document.createTextNode(difference.message));
+    if (difference.publicKey) {
+        const key = document.createElement('span');
+        key.className = 'key';
+        key.textContent = `Public key ${difference.publicKey}`;
+        item.append(key);
+    }
+    return item;
 }
 
 // ---- View / download ----
@@ -178,6 +315,7 @@ async function deleteConfig(config) {
     try {
         await api('DELETE', configPath(config));
         await loadConfigs();
+        await refreshConsistencyIfShown();
     } catch (error) {
         reportError(error);
     }
@@ -203,6 +341,7 @@ async function submitCreate(event) {
             $('create-dialog').close();
             await loadConfigs();
             showConfig(created);
+            await refreshConsistencyIfShown();
         } catch (error) {
             if (error.status !== 401) {
                 $('create-error').textContent = lockedMessage(error) || error.message;
@@ -244,6 +383,8 @@ async function logout() {
         await api('POST', '/api/auth/logout');
     } finally {
         renderConfigs([]);
+        $('consistency').hidden = true;
+        $('consistency-differences').replaceChildren();
         showLogin();
     }
 }
@@ -255,6 +396,11 @@ document.addEventListener('DOMContentLoaded', () => {
     $('create-form').addEventListener('submit', submitCreate);
     $('new-config').addEventListener('click', openCreate);
     $('logout').addEventListener('click', logout);
+    const check = $('check-consistency');
+    check.addEventListener('click', () => withBusy(check, checkConsistency));
+    $('close-consistency').addEventListener('click', () => {
+        $('consistency').hidden = true;
+    });
     $('download').addEventListener('click', downloadShown);
     document.querySelectorAll('[data-close]').forEach((element) =>
         element.addEventListener('click', () => element.closest('dialog').close()));

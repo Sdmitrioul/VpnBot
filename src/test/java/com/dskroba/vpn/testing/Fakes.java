@@ -7,6 +7,8 @@ import com.dskroba.vpn.type.VpnKeys;
 import com.dskroba.vpn.type.VpnServerConfiguration;
 import com.dskroba.vpn.utils.CommandRunner;
 import com.dskroba.vpn.utils.ExecUtils;
+import com.dskroba.vpn.utils.VpnUtils;
+import com.dskroba.vpn.utils.WireGuardCli;
 import com.dskroba.vpn.utils.WireGuardKeys;
 
 import java.io.IOException;
@@ -21,6 +23,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.function.Predicate;
 
 public final class Fakes {
@@ -29,6 +32,7 @@ public final class Fakes {
     public static final class InMemoryPrincipalService implements PrincipalService {
         public final Map<Long, Principal> principals = new LinkedHashMap<>();
         public RuntimeException failOnSave;
+        public RuntimeException failOnGetAll;
 
         @Override
         public Principal savePrincipal(Principal principal) {
@@ -46,6 +50,9 @@ public final class Fakes {
 
         @Override
         public List<Principal> getAllPrincipals() {
+            if (failOnGetAll != null) {
+                throw failOnGetAll;
+            }
             return List.copyOf(principals.values());
         }
     }
@@ -65,6 +72,18 @@ public final class Fakes {
          */
         public final List<Set<String>> deletedKeys = new ArrayList<>();
         public RuntimeException failOnDelete;
+        /**
+         * The server configuration's peers; {@link #serverPeers()} throws {@link #fileFailure} when set.
+         */
+        public List<VpnUtils.ServerPeer> serverPeers = new ArrayList<>();
+        public RuntimeException fileFailure;
+        /**
+         * The running interface's peers: allowed IPs and activity by public key. Both throw {@link #liveFailure}
+         * when set.
+         */
+        public Map<String, List<String>> liveAllowedIps = new LinkedHashMap<>();
+        public Map<String, WireGuardCli.PeerActivity> liveActivity = new LinkedHashMap<>();
+        public RuntimeException liveFailure;
         private int nextIp = 2;
 
         public FakeVpnService() {
@@ -95,6 +114,30 @@ public final class Fakes {
             }
             peers.remove(userConfiguration);
         }
+
+        @Override
+        public synchronized List<VpnUtils.ServerPeer> serverPeers() {
+            if (fileFailure != null) {
+                throw fileFailure;
+            }
+            return List.copyOf(serverPeers);
+        }
+
+        @Override
+        public synchronized Map<String, List<String>> liveAllowedIps() {
+            if (liveFailure != null) {
+                throw liveFailure;
+            }
+            return new LinkedHashMap<>(liveAllowedIps);
+        }
+
+        @Override
+        public synchronized Map<String, WireGuardCli.PeerActivity> livePeerActivity() {
+            if (liveFailure != null) {
+                throw liveFailure;
+            }
+            return new LinkedHashMap<>(liveActivity);
+        }
     }
 
     /**
@@ -108,6 +151,15 @@ public final class Fakes {
          * Commands to fail, like {@code wg} exiting with a non-zero code.
          */
         public Predicate<List<String>> failWhen = command -> false;
+        /**
+         * Commands run with {@link #runQuietly}, e.g. {@code wg show wg0 allowed-ips}, apart from {@link #commands}.
+         */
+        public final List<List<String>> quietCommands = new ArrayList<>();
+        /**
+         * The output of a command run quietly; none by default (an interface without peers).
+         */
+        public Function<List<String>, String> quietOutput = command -> "";
+        public Predicate<List<String>> failQuietlyWhen = command -> false;
 
         @Override
         public synchronized String run(List<String> command) {
@@ -126,6 +178,15 @@ public final class Fakes {
                         + ": Unable to modify interface: No such device");
             }
             return "";
+        }
+
+        @Override
+        public synchronized String runQuietly(List<String> command) {
+            quietCommands.add(List.copyOf(command));
+            if (failQuietlyWhen.test(command)) {
+                throw new ExecUtils.CommandException("Command exited with code 1: " + command);
+            }
+            return quietOutput.apply(command);
         }
 
         public List<String> last() {

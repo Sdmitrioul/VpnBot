@@ -5,6 +5,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
@@ -49,6 +50,18 @@ public final class ClientAddressAllocator {
      *                         {@code AllowedIPs} entry or {@code minClientIp} isn't valid, or no address is free
      */
     public static String nextClientIp(String content, String minClientIp) {
+        return nextClientIp(content, minClientIp, List.of());
+    }
+
+    /**
+     * Like {@link #nextClientIp(String, String)}, the {@code liveAllowedIps} (of the running interface, as
+     * {@code wg show <interface> allowed-ips} prints them) taking addresses the same way as the file's
+     * {@code AllowedIPs} entries: a peer that only the running interface has keeps its address, which {@code wg set}
+     * would otherwise move to the new peer, with its traffic.
+     *
+     * @throws CustomException as {@link #nextClientIp(String, String)} does, or when a live entry isn't valid
+     */
+    public static String nextClientIp(String content, String minClientIp, Collection<String> liveAllowedIps) {
         List<Ipv4Cidr> serverAddresses = serverAddresses(content);
         Ipv4Cidr server = serverAddress(serverAddresses);
         Ipv4Cidr subnet = new Ipv4Cidr(server.network(), server.prefix());
@@ -74,7 +87,9 @@ public final class ClientAddressAllocator {
                 taken.add(new Range(serverAddress.address(), serverAddress.address()));
             }
         }
-        for (Ipv4Cidr allowedIp : allowedIps(content)) {
+        List<Ipv4Cidr> peerAddresses = new ArrayList<>(allowedIps(content));
+        peerAddresses.addAll(parseIpv4Entries(liveAllowedIps, "on the running interface"));
+        for (Ipv4Cidr allowedIp : peerAddresses) {
             if (allowedIp.isStrictlyInside(subnet)) {
                 taken.add(new Range(allowedIp.network(), allowedIp.broadcast()));
             } else if (subnet.contains(allowedIp.address()) && allowedIp.address() != subnet.network()) {
@@ -153,16 +168,19 @@ public final class ClientAddressAllocator {
      *                         the addresses in use can't be told for sure then
      */
     public static List<Ipv4Cidr> allowedIps(String content) {
+        return parseIpv4Entries(values(content, PEER_SECTION, "allowedips"), "in the server configuration");
+    }
+
+    private static List<Ipv4Cidr> parseIpv4Entries(Collection<String> entries, String where) {
         List<Ipv4Cidr> result = new ArrayList<>();
-        for (String entry : values(content, PEER_SECTION, "allowedips")) {
+        for (String entry : entries) {
             if (isIpv6(entry)) {
                 continue;
             }
             try {
                 result.add(Ipv4Cidr.parse(entry));
             } catch (IllegalArgumentException e) {
-                throw new CustomException("Invalid AllowedIPs entry " + entry + " in the server configuration, "
-                        + "fix it by hand", e);
+                throw new CustomException("Invalid AllowedIPs entry " + entry + " " + where + ", fix it by hand", e);
             }
         }
         return result;

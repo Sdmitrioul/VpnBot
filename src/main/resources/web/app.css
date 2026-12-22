@@ -8,6 +8,7 @@
     --accent: #2f6fde;
     --accent-text: #ffffff;
     --danger: #c9372c;
+    --warning: #9a6700;
     --radius: 10px;
 }
 
@@ -20,6 +21,7 @@
         --border: #2e343e;
         --accent: #5b8ff0;
         --danger: #f0776b;
+        --warning: #e3b341;
     }
 }
 
@@ -201,6 +203,61 @@ td.row-actions .actions {
     display: none;
 }
 
+.warning {
+    color: var(--warning);
+    margin: 0 0 12px;
+}
+
+.warning:empty {
+    display: none;
+}
+
+td.activity {
+    white-space: nowrap;
+    font-size: 13px;
+}
+
+.consistency {
+    padding: 14px 16px;
+    margin-bottom: 16px;
+}
+
+.consistency-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 8px;
+}
+
+.consistency p {
+    margin: 0 0 8px;
+}
+
+.differences {
+    list-style: none;
+    padding: 0;
+    margin: 0 0 8px;
+}
+
+.differences li {
+    padding: 8px 0;
+    border-top: 1px solid var(--border);
+}
+
+.differences .kind {
+    font-weight: 600;
+    margin-right: 6px;
+}
+
+.differences .key {
+    display: block;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    color: var(--muted);
+    word-break: break-all;
+}
+
 dialog {
     border: 1px solid var(--border);
     border-radius: var(--radius);
@@ -249,7 +306,7 @@ dialog form {
 }
 
 @media (max-width: 560px) {
-    th:nth-child(2), td:nth-child(2) {
+    th:nth-child(2), td:nth-child(2), th:nth-child(5), td:nth-child(5) {
         display: none;
     }
 

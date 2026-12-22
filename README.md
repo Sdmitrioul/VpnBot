@@ -1,6 +1,6 @@
 # WireGuard VPN configs
 
-A small web app on the VPN entry node for managing WireGuard client configurations: list them, create one (with a QR code and a `.conf` download), and delete them. It replaces the former Telegram bot and keeps the bot's RocksDB storage, so configurations created from the bot are still listed and can be deleted.
+A small web app on the VPN entry node for managing WireGuard client configurations: list them (with each peer's last handshake and transfer), create one (with a QR code and a `.conf` download), delete them, and check that the DB, `wg0.conf` and the running interface agree. It replaces the former Telegram bot and keeps the bot's RocksDB storage, so configurations created from the bot are still listed and can be deleted.
 
 ---
 
@@ -13,7 +13,7 @@ Browser ──HTTPS──> Cloudflare Tunnel / reverse proxy ──HTTP──> W
                                                              VpnConfigService ──> PrincipalService ──> RocksDB (PrincipalDB)
                                                                   │
                                                                   ▼
-                                                             VpnService ──> wg0.conf + wg set (WireGuardCli)
+                                                             VpnService ──> wg0.conf + wg set / wg show (WireGuardCli)
 ```
 
 - **Storage**: the principal DB of the bot. Each principal (a former Telegram user, or `web`) holds a list of `{name, content}` configurations. New configurations are owned by the synthetic principal `web` (id `0`). The bot's other DBs (states, handlers) are no longer used and are left on disk untouched.
@@ -31,11 +31,31 @@ Browser ──HTTPS──> Cloudflare Tunnel / reverse proxy ──HTTP──> W
   - the subnet is the first IPv4 entry of `Address` in `[Interface]` (in file order, across `Address` lines; IPv6 entries are skipped), e.g. `10.7.0.0/24` from `Address = 10.7.0.1/24, fd00::1/64`. Keys and section names are read in any case and spacing, `#` starts a comment, entries are separated by commas and/or spaces. An add is refused, changing nothing, when there is no IPv4 `Address`, it isn't valid, or its subnet holds no client (`/31`, `/32`, or no prefix length);
   - never the network address, the broadcast address or any of the server's own addresses (every IPv4 `Address` entry of `[Interface]` inside the subnet, e.g. `10.7.0.2` in `Address = 10.7.0.1/24, 10.7.0.2/32`; only the first one defines the subnet);
   - an address is in use when an `AllowedIPs` entry of a `[Peer]` (any peer in the file, with or without `BEGIN_PEER` markers) is inside the subnet and smaller than it: a single address (`10.7.0.5/32` or `10.7.0.5`), or a range such as `10.7.0.4/30`, all of whose addresses are in use. An entry as wide as the subnet or wider but written with an address of the subnet (e.g. `10.7.0.5/24` or `10.7.0.5/16`, edited by hand) takes that one address. Other entries outside the subnet or covering all of it (`0.0.0.0/0`, `10.0.0.0/8`, `10.7.0.0/24`) and IPv6 entries are ignored: they are routes, not client addresses, and a client's `/32` is more specific than them. They no longer push the allocation out of the subnet. An `AllowedIPs` entry that isn't valid IPv4 or IPv6 refuses the add (the addresses in use can't be told), fix it by hand;
-  - gaps are filled: the address of a deleted configuration is given to the next new one. That is safe because a delete removes the peer from the running interface (`wg set ... remove`) and from `wg0.conf`; while its block is still in `wg0.conf` (e.g. a failed delete), its address stays in use. A peer that only the running interface still has (not in `wg0.conf`) would lose that address to the new peer, never take the new peer's traffic;
+  - the running interface's peers count too: their allowed IPs (`wg show wg0 allowed-ips`, read on every add) take addresses by the same rules as `AllowedIPs` in the file. So a peer that only the running interface has (e.g. after `wg0.conf` was restored by hand) keeps its address: `wg set` would otherwise move it to the new peer, with its traffic. When the running interface can't be read (it is down, or `wg` is missing), the add is refused and nothing is changed (fail-closed): the addresses in use can't be told, and `wg set` would fail anyway;
+  - gaps are filled: the address of a deleted configuration is given to the next new one. That is safe because a delete removes the peer from the running interface (`wg set ... remove`) and from `wg0.conf`; while its block is still in `wg0.conf` (e.g. a failed delete) or its peer is still on the interface, its address stays in use;
   - `VPN_MIN_CLIENT_IP`, when set and inside the subnet, is a lower bound: only addresses above it are given (gaps below it are not used). Outside the subnet it is ignored with a warning in the log. Unset (the default) means the whole subnet; `VPN_MIN_CLIENT_IP=10.7.0.1` with `Address = 10.7.0.1/24`, as in existing deployments, gives the same addresses as no bound, starting at `10.7.0.2`;
   - when no address is free, the add fails with "No free client address left in <subnet>" in the log: delete unused configurations, or move to a larger subnet by hand;
   - a client configuration has `Address = <ip>/32`: the server routes only that address to the client (`AllowedIPs = <ip>/32` in `wg0.conf`), and the client sends everything through the tunnel (`AllowedIPs = 0.0.0.0/0`), so it needs no route for the VPN subnet, which could also clash with a local network using the same range. Configurations created before keep their `/24`, which works the same way.
-- **The interface must be up** for changes: `wg set` fails if it isn't, and then the change fails and nothing is changed. Bring it up (`systemctl start wg-quick@wg0`) and repeat. The app never brings the interface up or down.
+- **The interface must be up** for changes: an add first reads its peers (`wg show`), and `wg set` fails if it isn't up; then the change fails and nothing is changed. Bring it up (`systemctl start wg-quick@wg0`) and repeat. The app never brings the interface up or down.
+- **Live status** (`WireGuardCli`): the configs list shows, for each configuration, the last handshake (relative, e.g. "3 min ago", or "never") and the transfer (received / sent by the server since the interface came up) of its peer, found by the public key derived from the stored configuration. It helps to see which configurations are in use. It is read with `wg show wg0 latest-handshakes` and `wg show wg0 transfer` (and `allowed-ips` for adds and the consistency check), never with `wg show wg0 dump`: the dump prints the interface's private key and every preshared key, while these print only public keys, addresses, times and counters. Their output is parsed at once (public key, allowed IPs, handshake time, byte counts; no endpoints) and never logged nor put into an error message (`ExecUtils.execQuietly`; the command line is logged at debug level only, the exit code at warn). When the interface can't be read (it is down, `wg` is missing, the output is unexpected), the configs are still listed, without these columns, under a "Live status unavailable" note; the reason is in the log.
+- **Consistency check** (`Reconciliation`), read-only: it reports, never fixes. It runs once at startup (logged as a warning listing every difference with names, public keys and addresses; one info line when everything agrees; a failure is logged and never stops the app) and on demand with "Check consistency" in the UI (`GET /api/reconcile`). It compares:
+  - the configurations in the DB, with the public key derived from each stored private key;
+  - every `[Peer]` of `wg0.conf` (its block name, `PublicKey` and `AllowedIPs`), inside `BEGIN_PEER` blocks or not;
+  - the running interface (`wg show wg0 allowed-ips`).
+
+  A configuration is matched to `wg0.conf` by its public key, or, when no `[Peer]` has it, by its block name `<ownerId>_<name>`; to the interface by its public key or the keys of the `[Peer]`s it was matched to. Blocks with other names (e.g. legacy blocks without the owner prefix, such as `# BEGIN_PEER phone`) and `[Peer]`s outside blocks are matched by key only, since the app only ever changes blocks named `<ownerId>_<name>`; they are reported with the block name as it is (`42_laptop` is shown as owner `42`, name `laptop`). The differences:
+
+  | Kind | Meaning |
+  |------|---------|
+  | Orphan peer | In `wg0.conf` and/or on the interface, but not in the DB |
+  | Missing peer | In the DB, but not in `wg0.conf` and/or not on the interface |
+  | Key mismatch | The block named after a configuration has another `PublicKey` than the one derived from it |
+  | Block name mismatch | A configuration's key is in a block of another name (or outside blocks): deleting the configuration revokes the peer but leaves that `[Peer]` in `wg0.conf` |
+  | Allowed IPs mismatch | The same public key has other `AllowedIPs` in `wg0.conf` than on the interface (compared as the interface holds them: `10.7.0.5` is `10.7.0.5/32`) |
+  | Duplicate | Several blocks with the same name, or several `[Peer]`s with the same `PublicKey` |
+  | Invalid peer | A `[Peer]` without a valid `PublicKey` |
+
+  When `wg0.conf` or the interface can't be read, the other sources are still compared and the report says which one is unavailable. Fix differences by hand (see Editing `wg0.conf`), or delete unused configurations.
 - **Keys**: client keys are generated in the JVM (`WireGuardKeys`): an X25519 key pair from the JDK and a 32 byte preshared key from `SecureRandom`, in the same base64 format as `wg genkey` / `wg pubkey` / `wg genpsk`. No process is started for them, so keys never show up in process arguments or command logs.
 - **Concurrency**: changes are serialized by a lock in `VpnConfigService` (read-modify-write of both the DB and `wg0.conf`).
 - **Failures**: a failure never restarts the interface or touches other peers.
@@ -48,10 +68,11 @@ Browser ──HTTPS──> Cloudflare Tunnel / reverse proxy ──HTTP──> W
 |--------|------|-------------|
 | `POST` | `/api/auth/login` | `{"username", "password"}` → `204` with the session cookie; `401` with `attemptsLeft`; `503` when locked |
 | `POST` | `/api/auth/logout` | Ends the session |
-| `GET` | `/api/configs` | `[{ownerId, owner, name, address}]` (no private keys) |
+| `GET` | `/api/configs` | `[{ownerId, owner, name, address, live, lastHandshake, rxBytes, txBytes}]` (no private keys). `live`: whether the interface has the peer, `null` when unknown; `lastHandshake`: seconds since the epoch, `0` for never, `null` when unknown or not live; `rxBytes`/`txBytes`: received/sent by the server, `null` likewise. Header `X-Live-Status: available` or `unavailable` (the interface can't be read: every live field is `null`) |
 | `POST` | `/api/configs` | `{"name"}` → `201` with `{..., confFileName, conf, pngBase64}`; `400` bad name, `409` duplicate |
 | `GET` | `/api/configs/{ownerId}/{name}` | The configuration with its QR code |
 | `DELETE` | `/api/configs/{ownerId}/{name}` | Removes the peer and the configuration |
+| `GET` | `/api/reconcile` | The consistency check: `{vpnInterface, fileName, consistent, fileAvailable, liveAvailable, dbPeers, filePeers, livePeers, differences: [{kind, ownerId, owner, name, publicKey, message}]}` (`filePeers`/`livePeers` are `null` when unavailable; unknown fields are `null`). Read-only |
 | `GET` | `/` | The web page (`src/main/resources/web`) |
 
 - The session is a random token in an `HttpOnly; SameSite=Strict` cookie (`Secure` when the request came through HTTPS, based on `X-Forwarded-Proto`), valid for `WEB_SESSION_TTL` (12h by default). Sessions are kept in memory, so a restart logs everyone out.
@@ -144,7 +165,7 @@ The deploy runs these steps:
 4. Writes the systemd unit, then stops the service gracefully (SIGTERM; Spring closes RocksDB) and archives the data directory to `$REMOTE_DIR/backups/data-<time>.tar.gz` (the last 10 are kept).
 5. Swaps the jar, keeping the previous one as `wireguard-vpn.jar.prev`, and starts the service. It then waits until the page answers, and shows the journal and log tail if it doesn't.
 
-The service runs as root (it edits `/etc/wireguard`, where it also creates its temporary files and `wg0.conf.bak`, and runs `wg set`; it never runs `wg-quick`), like `vpn-bot.service`, with `WorkingDirectory=$REMOTE_DIR`, `Restart=on-failure` and `RestartPreventExitStatus=77`.
+The service runs as root (it edits `/etc/wireguard`, where it also creates its temporary files and `wg0.conf.bak`, and runs `wg set` and `wg show`; it never runs `wg-quick`), like `vpn-bot.service`, with `WorkingDirectory=$REMOTE_DIR`, `Restart=on-failure` and `RestartPreventExitStatus=77`.
 
 To go back to the bot: `systemctl disable --now wireguard-vpn && systemctl enable --now vpn-bot`.
 
@@ -181,10 +202,10 @@ src/main/java/com/dskroba/vpn/
 ├── console/                # console client
 ├── principal/              # principal entity, repository, service (RocksDB JSON)
 ├── property/               # @ConfigurationProperties records
-├── service/                # VpnService (wg0.conf, wg set), VpnConfigService (configs)
+├── service/                # VpnService (wg0.conf, wg set, wg show), VpnConfigService (configs), Reconciliation (consistency check)
 ├── storage/                # RocksDB key-value storage
 ├── web/                    # WebServer, AuthService, FailedLoginCounter
-└── utils/                  # IP allocation, peer blocks, wg0.conf writes, QR codes, key generation, wg commands, process execution
+└── utils/                  # IP allocation, peer blocks, wg0.conf writes, QR codes, key generation, wg commands and output parsing, process execution
 src/main/resources/web/     # index.html, app.js, app.css
 devops/                     # deploy.sh, deploy-remote.sh, logback template, example properties
 ```

@@ -29,10 +29,23 @@
             <h1>VPN configs</h1>
             <div class="actions">
                 <button id="new-config" type="button">+ New config</button>
+                <button id="check-consistency" type="button" class="secondary">Check consistency</button>
                 <button id="logout" type="button" class="secondary">Log out</button>
             </div>
         </header>
         <p class="error" id="app-error" role="alert"></p>
+        <section id="consistency" class="card consistency" hidden aria-live="polite">
+            <div class="consistency-header">
+                <h2>Consistency check</h2>
+                <button id="close-consistency" type="button" class="secondary small">Close</button>
+            </div>
+            <p id="consistency-summary"></p>
+            <p id="consistency-notes" class="warning"></p>
+            <ul id="consistency-differences" class="differences"></ul>
+            <p class="muted hint">Read-only: nothing is changed. Fix differences by hand, or delete unused configs.</p>
+        </section>
+        <p id="live-note" class="warning" hidden>Live status unavailable: the interface can't be read (is it up?).
+            Last handshake and transfer are not shown.</p>
         <div class="card table-card">
             <table>
                 <thead>
@@ -40,6 +53,8 @@
                     <th>Name</th>
                     <th>Owner</th>
                     <th>Address</th>
+                    <th title="Latest handshake on the running interface">Last handshake</th>
+                    <th title="Received / sent by the server, since the interface came up">Transfer</th>
                     <th class="row-actions"><span class="visually-hidden">Actions</span></th>
                 </tr>
                 </thead>

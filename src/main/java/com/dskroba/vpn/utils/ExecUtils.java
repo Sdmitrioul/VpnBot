@@ -40,9 +40,28 @@ public final class ExecUtils {
         return exec(List.of(command), DEFAULT_TIMEOUT);
     }
 
+    /**
+     * Runs a command whose output is never logged nor put into an exception message, e.g. a {@code wg show} whose
+     * output is parsed: only its arguments (logged at debug level) and its exit code are. Its arguments must not carry
+     * secrets.
+     *
+     * @return its standard output and standard error, merged
+     */
+    public static String execQuietly(String... command) {
+        return exec(List.of(command), DEFAULT_TIMEOUT, false);
+    }
+
     static String exec(List<String> command, Duration timeout) {
+        return exec(command, timeout, true);
+    }
+
+    static String exec(List<String> command, Duration timeout, boolean logOutput) {
         long id = value.getAndIncrement();
-        log.info("Command id-{} to execute {}", id, command);
+        if (logOutput) {
+            log.info("Command id-{} to execute {}", id, command);
+        } else {
+            log.debug("Command id-{} to execute {}", id, command);
+        }
         Process process;
         try {
             process = new ProcessBuilder(command).redirectErrorStream(true).start();
@@ -64,11 +83,19 @@ public final class ExecUtils {
             int exitCode = process.exitValue();
             String output = await(stdout);
             if (exitCode != 0) {
+                if (!logOutput) {
+                    log.warn("Command id-{} exited with code {}: {} (output not logged)", id, exitCode, command);
+                    throw new CommandException("Command exited with code %d: %s".formatted(exitCode, command));
+                }
                 log.error("Command id-{} exited with code {}: {}, output: {}", id, exitCode, command, output);
                 throw new CommandException("Command exited with code %d: %s: %s"
                         .formatted(exitCode, command, output.strip()));
             }
-            log.info("Command id-{} succeeded, output: {}", id, output);
+            if (logOutput) {
+                log.info("Command id-{} succeeded, output: {}", id, output);
+            } else {
+                log.debug("Command id-{} succeeded", id);
+            }
             return output;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

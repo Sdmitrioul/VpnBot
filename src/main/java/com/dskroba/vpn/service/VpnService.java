@@ -18,6 +18,7 @@ import java.nio.file.Paths;
 import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
@@ -166,16 +167,29 @@ public class VpnService {
     }
 
     /**
-     * Allocates the lowest free address of the server's subnet ({@link ClientAddressAllocator#nextClientIp}), writes
-     * the peer to the file, then adds it to the interface. If the interface can't be changed, the previous
-     * file is put back and the peer removed from the interface in case it was added partly.
+     * Allocates the lowest free address of the server's subnet ({@link ClientAddressAllocator#nextClientIp}), taken
+     * by neither the file nor the running interface, writes the peer to the file, then adds it to the interface. If
+     * the interface can't be changed, the previous file is put back and the peer removed from the interface in case
+     * it was added partly.
+     * <p>
+     * When the running interface's peers can't be read, the add is refused and nothing is changed: an address taken
+     * by a peer that only the interface has can't be told then, and {@code wg set} would move it to the new peer
+     * (with its traffic). Besides, {@code wg set} fails too when the interface is down.
      */
     public UserConfiguration createUserConfiguration(String configurationName) {
         updateLock.lock();
         try {
             VpnKeys keys = WireGuardKeys.generate();
             String mainConfiguration = mainConfigurationFileContent();
-            String clientIp = ClientAddressAllocator.nextClientIp(mainConfiguration, serverConfiguration.minClientIp());
+            List<String> liveAllowedIps;
+            try {
+                liveAllowedIps = wireGuard.liveAllowedIps().values().stream().flatMap(List::stream).toList();
+            } catch (RuntimeException e) {
+                throw new CustomException(("Unable to read the peers of %s, the add is refused: is the interface "
+                        + "up?").formatted(wireGuard.vpnInterface()), e);
+            }
+            String clientIp = ClientAddressAllocator.nextClientIp(mainConfiguration, serverConfiguration.minClientIp(),
+                    liveAllowedIps);
             String clientConfigFile = VpnUtils.generateUserConfig(keys, clientIp, serverConfiguration);
             byte[] png = VpnUtils.generateQrPng(clientConfigFile);
             String newPeerBlock = VpnUtils.generatePeerBlock(keys, configurationName, clientIp);
@@ -216,6 +230,41 @@ public class VpnService {
                     configurationName, mainConfigurationFile, e);
             cause.addSuppressed(e);
         }
+    }
+
+    /**
+     * The {@code [Peer]} sections of the server configuration file (public keys and allowed IPs only).
+     *
+     * @throws CustomException when the file can't be read or its peer blocks are broken
+     */
+    public List<VpnUtils.ServerPeer> serverPeers() {
+        return VpnUtils.serverPeers(mainConfigurationFileContent());
+    }
+
+    /**
+     * The allowed IPs of every peer of the running interface, by public key.
+     *
+     * @throws CustomException when they can't be read, e.g. the interface is down or {@code wg} is missing
+     */
+    public Map<String, List<String>> liveAllowedIps() {
+        return wireGuard.liveAllowedIps();
+    }
+
+    /**
+     * The latest handshake and transfer of every peer of the running interface, by public key.
+     *
+     * @throws CustomException when they can't be read, e.g. the interface is down or {@code wg} is missing
+     */
+    public Map<String, WireGuardCli.PeerActivity> livePeerActivity() {
+        return wireGuard.livePeerActivity();
+    }
+
+    public String vpnInterface() {
+        return wireGuard.vpnInterface();
+    }
+
+    public Path configurationFile() {
+        return mainConfigurationFile;
     }
 
     /**

@@ -1,11 +1,16 @@
 package com.dskroba.vpn.web;
 
 import com.dskroba.vpn.base.bean.AbstractBean;
+import com.dskroba.vpn.service.Reconciliation;
 import com.dskroba.vpn.service.VpnConfigService;
+import com.dskroba.vpn.service.VpnConfigService.Activity;
+import com.dskroba.vpn.service.VpnConfigService.ConfigList;
+import com.dskroba.vpn.service.VpnConfigService.ListedConfig;
 import com.dskroba.vpn.service.VpnConfigService.ConfigDetails;
 import com.dskroba.vpn.service.VpnConfigService.ConfigException;
 import com.dskroba.vpn.service.VpnConfigService.ConfigSummary;
 import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 import com.google.gson.JsonParseException;
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
@@ -32,10 +37,11 @@ import static com.dskroba.vpn.base.Utils.shutdownExecutorService;
  * <pre>
  * POST   /api/auth/login                 {"username": "...", "password": "..."} -> session cookie
  * POST   /api/auth/logout
- * GET    /api/configs                    list
+ * GET    /api/configs                    list, with the peers' latest handshake and transfer
  * POST   /api/configs                    {"name": "..."} -> created config
  * GET    /api/configs/{ownerId}/{name}   config with its QR code
  * DELETE /api/configs/{ownerId}/{name}
+ * GET    /api/reconcile                  differences between the DB, the server configuration and the interface
  * GET    /, /app.js, /app.css            the page
  * </pre>
  * The session is an HttpOnly, SameSite=Strict cookie. POST and DELETE also need the {@code X-Requested-With} header,
@@ -46,6 +52,11 @@ public final class WebServer extends AbstractBean {
     static final String SESSION_COOKIE = "vpn_session";
     static final String CSRF_HEADER = "X-Requested-With";
     private static final String CONFIGS_PATH = "/api/configs";
+    /**
+     * Response header of {@code GET /api/configs}: {@code available}, or {@code unavailable} when the running
+     * interface can't be read and the configs come without their live status.
+     */
+    static final String LIVE_STATUS_HEADER = "X-Live-Status";
     private static final int MAX_BODY_BYTES = 4096;
     private static final String CSP = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
             + "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
@@ -59,7 +70,10 @@ public final class WebServer extends AbstractBean {
     private final int port;
     private final AuthService authService;
     private final VpnConfigService configService;
-    private final Gson gson = new Gson();
+    /**
+     * Nulls are written, so that a missing value (e.g. an unknown latest handshake) is {@code null} in the JSON.
+     */
+    private final Gson gson = new GsonBuilder().serializeNulls().create();
 
     private volatile HttpServer server;
     private volatile ExecutorService executor;
@@ -164,10 +178,15 @@ public final class WebServer extends AbstractBean {
             case CONFIGS_PATH -> {
                 requireSession(exchange);
                 switch (method) {
-                    case "GET" -> sendJson(exchange, 200, configService.list());
+                    case "GET" -> listConfigs(exchange);
                     case "POST" -> createConfig(exchange);
                     default -> throw new ApiException(405, "Method is not allowed");
                 }
+            }
+            case "/api/reconcile" -> {
+                requireSession(exchange);
+                requireMethod(method, "GET");
+                sendJson(exchange, 200, reconciliation(configService.reconcile()));
             }
             default -> {
                 if (!path.startsWith(CONFIGS_PATH + "/")) {
@@ -201,6 +220,28 @@ public final class WebServer extends AbstractBean {
             case AuthService.LoginResult.LockedOut _ ->
                     sendError(exchange, 503, "Too many failed logins: the server is shutting down");
         }
+    }
+
+    private void listConfigs(HttpExchange exchange) throws IOException {
+        ConfigList list = configService.list();
+        exchange.getResponseHeaders().set(LIVE_STATUS_HEADER, list.liveAvailable() ? "available" : "unavailable");
+        sendJson(exchange, 200, list.configs().stream().map(WebServer::listEntry).toList());
+    }
+
+    private static ConfigListEntry listEntry(ListedConfig config) {
+        ConfigSummary summary = config.summary();
+        Activity activity = config.activity();
+        return new ConfigListEntry(summary.ownerId(), summary.owner(), summary.name(), summary.address(),
+                activity == null ? null : activity.live(),
+                activity == null ? null : activity.lastHandshake(),
+                activity == null ? null : activity.rxBytes(),
+                activity == null ? null : activity.txBytes());
+    }
+
+    private static ReconciliationResponse reconciliation(Reconciliation.Report report) {
+        return new ReconciliationResponse(report.vpnInterface(), report.fileName(), report.consistent(),
+                report.fileAvailable(), report.liveAvailable(), report.dbPeers(), report.filePeers(),
+                report.livePeers(), report.differences());
     }
 
     private void createConfig(HttpExchange exchange) throws IOException {
@@ -390,6 +431,20 @@ public final class WebServer extends AbstractBean {
 
     private record ConfigResponse(long ownerId, String owner, String name, String address,
                                   String confFileName, String conf, String pngBase64) {
+    }
+
+    /**
+     * @param live          whether the running interface has the peer; {@code null} when unknown
+     * @param lastHandshake seconds since the epoch, {@code 0} for never; {@code null} when unknown or not live
+     */
+    private record ConfigListEntry(long ownerId, String owner, String name, String address, Boolean live,
+                                   Long lastHandshake, Long rxBytes, Long txBytes) {
+    }
+
+    private record ReconciliationResponse(String vpnInterface, String fileName, boolean consistent,
+                                          boolean fileAvailable, boolean liveAvailable, int dbPeers,
+                                          Integer filePeers, Integer livePeers,
+                                          List<Reconciliation.Difference> differences) {
     }
 
     private record ErrorResponse(String error) {

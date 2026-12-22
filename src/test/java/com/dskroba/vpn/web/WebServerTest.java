@@ -6,6 +6,13 @@ import com.dskroba.vpn.service.VpnConfigService;
 import com.dskroba.vpn.testing.Fakes;
 import com.dskroba.vpn.testing.Fakes.FakeVpnService;
 import com.dskroba.vpn.testing.Fakes.InMemoryPrincipalService;
+import com.dskroba.vpn.testing.Fakes.RecordingCommandRunner;
+import com.dskroba.vpn.testing.LogCapture;
+import com.dskroba.vpn.service.VpnService;
+import com.dskroba.vpn.type.VpnServerConfiguration;
+import com.dskroba.vpn.utils.ExecUtils;
+import com.dskroba.vpn.utils.WireGuardCli;
+import com.dskroba.vpn.utils.WireGuardKeys;
 import com.dskroba.vpn.type.UserVpnConfiguration;
 import com.dskroba.vpn.utils.VpnUtils;
 import com.google.gson.Gson;
@@ -22,12 +29,17 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Base64;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -65,10 +77,14 @@ class WebServerTest {
     }
 
     private WebServer newServer() {
+        return newServer(new VpnConfigService(principals, vpn));
+    }
+
+    private WebServer newServer(VpnConfigService configService) {
         AuthService auth = new AuthService(USER, PASSWORD,
                 new FailedLoginCounter(dir.resolve("failures"), AuthService.MAX_FAILED_LOGINS),
                 Duration.ofHours(1), Duration.ZERO, lockouts::incrementAndGet, Clock.systemUTC());
-        return new WebServer("127.0.0.1", 0, auth, new VpnConfigService(principals, vpn));
+        return new WebServer("127.0.0.1", 0, auth, configService);
     }
 
     @Test
@@ -90,6 +106,7 @@ class WebServerTest {
         assertEquals(401, send(post("/api/configs", "{\"name\":\"iphone\"}", null)).statusCode());
         assertEquals(401, send(delete("/api/configs/0/iphone", null)).statusCode());
         assertEquals(401, send(get("/api/configs").header("Cookie", "vpn_session=forged")).statusCode());
+        assertEquals(401, send(get("/api/reconcile")).statusCode());
         assertEquals(List.of(), vpn.peers);
     }
 
@@ -197,6 +214,150 @@ class WebServerTest {
         assertEquals(503, send(get("/")).statusCode());
         assertEquals(503, send(get("/api/configs").header("Cookie", session)).statusCode());
         assertEquals(503, send(post("/api/auth/login", credentials(PASSWORD), null)).statusCode());
+    }
+
+    @Test
+    void listsTheLiveActivityOfEachConfig() throws Exception {
+        String session = login();
+        send(post("/api/configs", "{\"name\":\"iphone\"}", session));
+        send(post("/api/configs", "{\"name\":\"laptop\"}", session));
+        send(post("/api/configs", "{\"name\":\"tablet\"}", session));
+        vpn.liveActivity.put(vpn.publicKeys.get("0_iphone"), new WireGuardCli.PeerActivity(1766400000L, 1024, 2048));
+        vpn.liveActivity.put(vpn.publicKeys.get("0_laptop"), new WireGuardCli.PeerActivity(0, 0, 0));
+
+        HttpResponse<String> response = send(get("/api/configs").header("Cookie", session));
+
+        assertEquals(200, response.statusCode());
+        assertEquals("available", response.headers().firstValue("X-Live-Status").orElseThrow());
+        assertEquals("no-store", response.headers().firstValue("Cache-Control").orElseThrow());
+        JsonArray list = gson.fromJson(response.body(), JsonArray.class);
+        assertEquals(gson.fromJson("""
+                {"ownerId": 0, "owner": "web", "name": "iphone", "address": "10.7.0.2", "live": true,
+                 "lastHandshake": 1766400000, "rxBytes": 1024, "txBytes": 2048}""", JsonObject.class), list.get(0));
+        assertEquals(gson.fromJson("""
+                {"ownerId": 0, "owner": "web", "name": "laptop", "address": "10.7.0.3", "live": true,
+                 "lastHandshake": 0, "rxBytes": 0, "txBytes": 0}""", JsonObject.class), list.get(1), "never");
+        assertEquals(gson.fromJson("""
+                {"ownerId": 0, "owner": "web", "name": "tablet", "address": "10.7.0.4", "live": false,
+                 "lastHandshake": null, "rxBytes": null, "txBytes": null}""", JsonObject.class), list.get(2));
+    }
+
+    @Test
+    void listsConfigsWhenTheLiveStatusIsUnavailable() throws Exception {
+        String session = login();
+        send(post("/api/configs", "{\"name\":\"iphone\"}", session));
+        vpn.liveFailure = new ExecUtils.CommandException("Command exited with code 1: [wg, show, wg0, transfer]");
+
+        HttpResponse<String> response = send(get("/api/configs").header("Cookie", session));
+
+        assertEquals(200, response.statusCode());
+        assertEquals("unavailable", response.headers().firstValue("X-Live-Status").orElseThrow());
+        JsonObject entry = gson.fromJson(response.body(), JsonArray.class).get(0).getAsJsonObject();
+        assertEquals("iphone", entry.get("name").getAsString());
+        for (String field : List.of("live", "lastHandshake", "rxBytes", "txBytes")) {
+            assertTrue(entry.get(field).isJsonNull(), field);
+        }
+    }
+
+    @Test
+    void reportsTheDifferences() throws Exception {
+        String session = login();
+        send(post("/api/configs", "{\"name\":\"iphone\"}", session));
+        String orphan = WireGuardKeys.generate().publicKey();
+        vpn.serverPeers.add(new VpnUtils.ServerPeer("phone", orphan, List.of("10.7.0.9/32")));
+        vpn.liveFailure = new ExecUtils.CommandException("Command exited with code 1: [wg, show, wg0, allowed-ips]");
+
+        HttpResponse<String> response = send(get("/api/reconcile").header("Cookie", session));
+
+        assertEquals(200, response.statusCode(), response.body());
+        assertEquals("no-store", response.headers().firstValue("Cache-Control").orElseThrow());
+        assertEquals(gson.fromJson("""
+                {"vpnInterface": "wg0", "fileName": "wg0.conf", "consistent": false, "fileAvailable": true,
+                 "liveAvailable": false, "dbPeers": 1, "filePeers": 1, "livePeers": null, "differences": [
+                   {"kind": "MISSING_PEER", "ownerId": 0, "owner": "web", "name": "iphone", "publicKey": "%s",
+                    "message": "In the DB but not in wg0.conf"},
+                   {"kind": "ORPHAN_PEER", "ownerId": null, "owner": null, "name": "phone", "publicKey": "%s",
+                    "message": "Block phone of wg0.conf (AllowedIPs [10.7.0.9/32]) is not in the DB"}]}"""
+                .formatted(vpn.publicKeys.get("0_iphone"), orphan), JsonObject.class),
+                gson.fromJson(response.body(), JsonObject.class));
+        assertEquals(405, send(post("/api/reconcile", "{}", session)).statusCode(), "read-only");
+    }
+
+    /**
+     * End to end, with the real {@link VpnService}: the server's private key and the preshared keys in wg0.conf, and
+     * the stored client private keys, are in no response and no log line; and no {@code wg} command that prints
+     * secrets is run.
+     */
+    @Test
+    void liveStatusAndReconciliationCarryNoSecrets() throws Exception {
+        server.stop();
+        Path configurationFile = dir.resolve("wg0.conf");
+        String serverPrivateKey = WireGuardKeys.generate().privateKey();
+        String manualKey = WireGuardKeys.generate().publicKey();
+        String manualPsk = WireGuardKeys.generate().presharedKey();
+        Files.writeString(configurationFile, """
+                [Interface]
+                Address = 10.7.0.1/24
+                PrivateKey = %s
+                ListenPort = 51820
+
+                [Peer]
+                PublicKey = %s
+                PresharedKey = %s
+                AllowedIPs = 10.7.0.50/32
+                """.formatted(serverPrivateKey, manualKey, manualPsk));
+        RecordingCommandRunner wg = new RecordingCommandRunner();
+        VpnService realVpn = new VpnService(configurationFile.toString(),
+                new VpnServerConfiguration("1.2.3.4", 51820, "serverKey", "8.8.8.8", "wg0", null), wg);
+        server = newServer(new VpnConfigService(principals, realVpn));
+        server.start();
+
+        try (LogCapture logs = new LogCapture()) {
+            String session = login();
+            HttpResponse<String> created = send(post("/api/configs", "{\"name\":\"iphone\"}", session));
+            assertEquals(201, created.statusCode(), created.body());
+            String content = Files.readString(configurationFile);
+            String iphone = VpnUtils.peerPublicKeys(content, "0_iphone").getFirst();
+            Matcher psk = Pattern.compile("PresharedKey = (\\S+)").matcher(content);
+            List<String> secrets = new ArrayList<>(List.of(serverPrivateKey));
+            while (psk.find()) {
+                secrets.add(psk.group(1));
+            }
+            Matcher clientKey = Pattern.compile("PrivateKey = (\\S+)")
+                    .matcher(gson.fromJson(created.body(), JsonObject.class).get("conf").getAsString());
+            assertTrue(clientKey.find());
+            secrets.add(clientKey.group(1));
+            assertEquals(4, secrets.size(), "the server key, two preshared keys and the client key");
+            wg.quietOutput = command -> switch (command.getLast()) {
+                case "allowed-ips" -> iphone + "\t10.7.0.2/32\n" + manualKey + "\t10.7.0.50/32\n";
+                case "latest-handshakes" -> iphone + "\t1766400000\n" + manualKey + "\t0\n";
+                case "transfer" -> iphone + "\t1\t2\n" + manualKey + "\t0\t0\n";
+                default -> throw new AssertionError("unexpected command " + command);
+            };
+
+            HttpResponse<String> list = send(get("/api/configs").header("Cookie", session));
+            HttpResponse<String> report = send(get("/api/reconcile").header("Cookie", session));
+            new VpnConfigService(principals, realVpn).logReconciliation();
+
+            assertEquals(1766400000L, gson.fromJson(list.body(), JsonArray.class).get(0).getAsJsonObject()
+                    .get("lastHandshake").getAsLong());
+            JsonObject reportJson = gson.fromJson(report.body(), JsonObject.class);
+            assertEquals(1, reportJson.getAsJsonArray("differences").size(), report.body());
+            assertEquals(manualKey, reportJson.getAsJsonArray("differences").get(0).getAsJsonObject()
+                    .get("publicKey").getAsString());
+            String logged = logs.text();
+            assertTrue(logged.contains("ORPHAN_PEER"), logged);
+            for (String secret : secrets) {
+                assertFalse(list.body().contains(secret), "list");
+                assertFalse(report.body().contains(secret), "reconcile");
+                assertFalse(logged.contains(secret), "logs");
+            }
+            for (List<String> command : wg.quietCommands) {
+                assertEquals(List.of("wg", "show", "wg0"), command.subList(0, 3));
+                assertTrue(Set.of("allowed-ips", "latest-handshakes", "transfer").contains(command.get(3)),
+                        command.toString());
+            }
+        }
     }
 
     @Test
