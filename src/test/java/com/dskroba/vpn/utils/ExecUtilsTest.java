@@ -7,7 +7,6 @@ import java.time.Duration;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -37,22 +36,16 @@ class ExecUtilsTest {
     }
 
     @Test
-    public void secretPassesStdinAndReturnsOnlyStdout() {
-        assertEquals("key\n", ExecUtils.execSecret("key\n", "sh", "-c", "cat; echo warning >&2"));
-    }
-
-    @Test
-    public void secretFailureCarriesStderrButNotStdout() {
-        CommandException e = assertThrows(CommandException.class,
-                () -> ExecUtils.execSecret("secret-key", "sh", "-c", "cat; echo bad input >&2; exit 1"));
-        assertTrue(e.getMessage().contains("bad input"), e.getMessage());
-        assertFalse(e.getMessage().contains("secret-key"), e.getMessage());
+    public void closesStandardInput() {
+        // a command reading its input would otherwise wait for it until the timeout
+        assertEquals("done\n", assertTimeoutPreemptively(Duration.ofSeconds(10),
+                () -> ExecUtils.exec(List.of("sh", "-c", "cat; echo done"), Duration.ofSeconds(5))));
     }
 
     @Test
     public void killsCommandAfterTimeout() {
         CommandException e = assertTimeoutPreemptively(Duration.ofSeconds(10), () -> assertThrows(CommandException.class,
-                () -> ExecUtils.exec(List.of("sleep", "30"), null, false, Duration.ofMillis(200))));
+                () -> ExecUtils.exec(List.of("sleep", "30"), Duration.ofMillis(200))));
         assertTrue(e.getMessage().contains("timed out"), e.getMessage());
     }
 
@@ -60,7 +53,7 @@ class ExecUtilsTest {
     public void killsChildrenAfterTimeout() {
         // the child keeps the output pipe open: without killing it the output would never end
         CommandException e = assertTimeoutPreemptively(Duration.ofSeconds(10), () -> assertThrows(CommandException.class,
-                () -> ExecUtils.exec(List.of("sh", "-c", "sleep 30; true"), null, false, Duration.ofMillis(200))));
+                () -> ExecUtils.exec(List.of("sh", "-c", "sleep 30; true"), Duration.ofMillis(200))));
         assertTrue(e.getMessage().contains("timed out"), e.getMessage());
     }
 }

@@ -13,11 +13,12 @@ Browser ──HTTPS──> Cloudflare Tunnel / reverse proxy ──HTTP──> W
                                                              VpnConfigService ──> PrincipalService ──> RocksDB (PrincipalDB)
                                                                   │
                                                                   ▼
-                                                             VpnService ──> wg0.conf + wg / wg-quick
+                                                             VpnService ──> wg0.conf + wg-quick
 ```
 
 - **Storage**: the principal DB of the bot. Each principal (a former Telegram user, or `web`) holds a list of `{name, content}` configurations. New configurations are owned by the synthetic principal `web` (id `0`). The bot's other DBs (states, handlers) are no longer used and are left on disk untouched.
 - **Peers**: every configuration has a block in `wg0.conf` between `# BEGIN_PEER <ownerId>_<name>` and `# END_PEER <ownerId>_<name>`, the same naming as the bot used.
+- **Keys**: client keys are generated in the JVM (`WireGuardKeys`): an X25519 key pair from the JDK and a 32 byte preshared key from `SecureRandom`, in the same base64 format as `wg genkey` / `wg pubkey` / `wg genpsk`. No process is started for them, so keys never show up in process arguments or command logs.
 - **Concurrency**: changes are serialized by a lock in `VpnConfigService` (read-modify-write of both the DB and `wg0.conf`). When a configuration can't be saved, its peer is removed again. A delete removes the peer first, so a failure can't leave a forgotten peer with VPN access.
 
 ### Web API
@@ -74,7 +75,7 @@ Logging uses Logback through Spring Boot. Pass a configuration with `-Dlogging.c
 
 ## Build and run locally
 
-Requires JDK 25 (Gradle picks it through the toolchain, whatever JVM runs Gradle) and Linux with `wg`/`wg-quick` for real changes.
+Requires JDK 25 (Gradle picks it through the toolchain, whatever JVM runs Gradle) and Linux with `wg-quick` for real changes.
 
 ```bash
 ./gradlew build        # tests + build/libs/wireguard-vpn.jar and wireguard-vpn-console.jar
@@ -159,10 +160,10 @@ src/main/java/com/dskroba/vpn/
 ├── console/                # console client
 ├── principal/              # principal entity, repository, service (RocksDB JSON)
 ├── property/               # @ConfigurationProperties records
-├── service/                # VpnService (wg0.conf, wg), VpnConfigService (configs)
+├── service/                # VpnService (wg0.conf, wg-quick), VpnConfigService (configs)
 ├── storage/                # RocksDB key-value storage
 ├── web/                    # WebServer, AuthService, FailedLoginCounter
-└── utils/                  # IP allocation, peer blocks, QR codes, process execution
+└── utils/                  # IP allocation, peer blocks, QR codes, key generation, process execution
 src/main/resources/web/     # index.html, app.js, app.css
 devops/                     # deploy.sh, deploy-remote.sh, logback template, example properties
 ```

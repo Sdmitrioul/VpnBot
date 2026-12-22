@@ -20,17 +20,11 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
-import static com.dskroba.vpn.utils.ExecUtils.execSecret;
-
 public final class VpnUtils {
     private static final Logger log = LogManager.getLogger(VpnUtils.class);
 
     private static final Pattern ALLOWED_IPS_PATTERN =
             Pattern.compile("AllowedIPs\\s*=\\s*(\\d+\\.\\d+\\.\\d+\\.\\d+)");
-    /**
-     * A base64-encoded 32 byte WireGuard key.
-     */
-    private static final Pattern KEY_PATTERN = Pattern.compile("[A-Za-z0-9+/]{43}=");
     private static final Map<EncodeHintType, Object> ENCODER_HINTS = Map.of(
             EncodeHintType.ERROR_CORRECTION, ErrorCorrectionLevel.M,
             EncodeHintType.MARGIN, 2);
@@ -109,24 +103,6 @@ public final class VpnUtils {
             }
         }
         return true;
-    }
-
-    public static VpnKeys generateKeys() {
-        String clientPrivateKey = requireKey(execSecret(null, "wg", "genkey"), "private");
-        String clientPublicKey = requireKey(execSecret(clientPrivateKey, "wg", "pubkey"), "public");
-        String presharedKey = requireKey(execSecret(null, "wg", "genpsk"), "preshared");
-        return new VpnKeys(clientPublicKey, clientPrivateKey, presharedKey);
-    }
-
-    /**
-     * @return the key without surrounding whitespace, when it is a base64-encoded 32 byte WireGuard key
-     */
-    private static String requireKey(String output, String kind) {
-        String key = output.strip();
-        if (!KEY_PATTERN.matcher(key).matches()) {
-            throw new CustomException("wg printed something other than a %s key".formatted(kind));
-        }
-        return key;
     }
 
     public static String generatePeerBlock(VpnKeys keys, String clientConfigName, String clientIp) {

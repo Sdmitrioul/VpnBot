@@ -6,7 +6,6 @@ import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -32,39 +31,28 @@ public final class ExecUtils {
     private static final Duration OUTPUT_DRAIN_TIMEOUT = Duration.ofSeconds(5);
 
     /**
-     * Runs a command whose output may be logged, e.g. {@code wg-quick up wg0}.
+     * Runs a command, e.g. {@code wg-quick up wg0}. Its arguments and output are logged, so they must not carry secrets.
      *
      * @return its standard output and standard error, merged
      */
     public static String exec(String... command) {
-        return exec(List.of(command), null, false, DEFAULT_TIMEOUT);
+        return exec(List.of(command), DEFAULT_TIMEOUT);
     }
 
-    /**
-     * Runs a command that reads or prints secrets, e.g. {@code wg genkey}. Neither its input nor its standard output
-     * is logged or put in an exception; its standard error is, when it fails.
-     *
-     * @param stdin written to the command's standard input, {@code null} for none
-     * @return its standard output
-     */
-    public static String execSecret(String stdin, String... command) {
-        return exec(List.of(command), stdin, true, DEFAULT_TIMEOUT);
-    }
-
-    static String exec(List<String> command, String stdin, boolean secret, Duration timeout) {
+    static String exec(List<String> command, Duration timeout) {
         long id = value.getAndIncrement();
         log.info("Command id-{} to execute {}", id, command);
         Process process;
         try {
-            process = new ProcessBuilder(command).redirectErrorStream(!secret).start();
+            process = new ProcessBuilder(command).redirectErrorStream(true).start();
         } catch (IOException e) {
             log.error("Command id-{} failed to start: {}", id, command, e);
             throw new CommandException("Command failed to start: " + command, e);
         }
         try {
             CompletableFuture<String> stdout = readAsync(process.getInputStream());
-            CompletableFuture<String> stderr = secret ? readAsync(process.getErrorStream()) : null;
-            writeStdin(process, stdin);
+            // nothing is written to it: closing it lets a command that reads its input go on
+            process.getOutputStream().close();
 
             if (!process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS)) {
                 process.descendants().forEach(ProcessHandle::destroyForcibly);
@@ -74,17 +62,12 @@ public final class ExecUtils {
             }
             int exitCode = process.exitValue();
             String output = await(stdout);
-            String errors = stderr == null ? output : await(stderr);
             if (exitCode != 0) {
-                log.error("Command id-{} exited with code {}: {}, output: {}", id, exitCode, command, errors);
+                log.error("Command id-{} exited with code {}: {}, output: {}", id, exitCode, command, output);
                 throw new CommandException("Command exited with code %d: %s: %s"
-                        .formatted(exitCode, command, errors.strip()));
+                        .formatted(exitCode, command, output.strip()));
             }
-            if (secret) {
-                log.info("Command id-{} succeeded, output hidden", id);
-            } else {
-                log.info("Command id-{} succeeded, output: {}", id, output);
-            }
+            log.info("Command id-{} succeeded, output: {}", id, output);
             return output;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -94,14 +77,6 @@ public final class ExecUtils {
             process.destroyForcibly();
             log.error("Command id-{} I/O failed: {}", id, command, e);
             throw new CommandException("Command I/O failed: " + command, e);
-        }
-    }
-
-    private static void writeStdin(Process process, String stdin) throws IOException {
-        try (OutputStream input = process.getOutputStream()) {
-            if (stdin != null) {
-                input.write(stdin.getBytes(StandardCharsets.UTF_8));
-            }
         }
     }
 

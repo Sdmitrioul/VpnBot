@@ -4,6 +4,7 @@ import com.dskroba.vpn.exception.CustomException;
 import com.dskroba.vpn.type.VpnKeys;
 import com.dskroba.vpn.type.VpnServerConfiguration;
 import com.dskroba.vpn.utils.VpnUtils;
+import com.dskroba.vpn.utils.WireGuardKeys;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -47,7 +48,7 @@ public class VpnService {
     public UserConfiguration createUserConfiguration(String configurationName) {
         updateLock.lock();
         try {
-            VpnKeys keys = generateKeys();
+            VpnKeys keys = WireGuardKeys.generate();
             String mainConfiguration = new String(readFile(mainConfigurationFile)
                     .orElseThrow(() -> new CustomException("Configuration file must be present!")));
             String clientIp = getNextPeerIp(mainConfiguration, serverConfiguration.minClientIp())
