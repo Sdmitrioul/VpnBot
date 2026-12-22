@@ -18,7 +18,6 @@ import java.io.IOException;
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.stream.Collectors;
 
 public final class VpnUtils {
     private static final Logger log = LogManager.getLogger(VpnUtils.class);
@@ -26,6 +25,17 @@ public final class VpnUtils {
     private static final Pattern ALLOWED_IPS_PATTERN =
             Pattern.compile("AllowedIPs\\s*=\\s*(\\d+\\.\\d+\\.\\d+\\.\\d+)");
     private static final Pattern PRIVATE_KEY_PATTERN = Pattern.compile("(?mi)^\\s*PrivateKey\\s*=\\s*(\\S+)\\s*$");
+    private static final String BEGIN_PEER = "BEGIN_PEER";
+    private static final String END_PEER = "END_PEER";
+    /**
+     * A peer marker line, trimmed: {@code # BEGIN_PEER <name>} or {@code # END_PEER <name>}. Recognized loosely
+     * (any spaces, none after {@code #}), so that a marker edited by hand is still seen by the validation.
+     */
+    private static final Pattern PEER_MARKER = Pattern.compile("#\\s*(BEGIN_PEER|END_PEER)(?:\\s+(.*))?");
+    /**
+     * A line ending: {@code \n}, {@code \r\n} (one line ending, not two) or a lone {@code \r}.
+     */
+    private static final Pattern LINE_TERMINATOR = Pattern.compile("\\r\\n|\\n|\\r");
     private static final Pattern PUBLIC_KEY_PATTERN = Pattern.compile("(?i)PublicKey\\s*=\\s*(\\S*)");
     private static final Map<EncodeHintType, Object> ENCODER_HINTS = Map.of(
             EncodeHintType.ERROR_CORRECTION, ErrorCorrectionLevel.M,
@@ -73,34 +83,20 @@ public final class VpnUtils {
      * {@code # END_PEER <name>}: normally one, none when there is no such block. The keys are returned as written,
      * not validated.
      *
-     * @throws CustomException when a block isn't closed, is nested, or doesn't have exactly one {@code PublicKey}:
-     *                         the peer to remove can't be told for sure
+     * @throws CustomException when the peer blocks are broken ({@link #validatePeerBlocks(String)}) or a block named
+     *                         {@code name} doesn't have exactly one {@code PublicKey}: the peer to remove can't be
+     *                         told for sure
      */
     public static List<String> peerPublicKeys(String content, String name) {
-        String beginMarker = beginPeerMarker(name);
-        String endMarker = endPeerMarker(name);
+        List<Line> lines = lines(content);
         List<String> keys = new ArrayList<>();
-        boolean inBlock = false;
-        String key = null;
-        for (String line : content.split("\\R")) {
-            String trimmed = line.trim();
-            if (trimmed.equals(beginMarker)) {
-                if (inBlock) {
-                    throw new CustomException("Peer block " + name + " is opened twice without " + endMarker);
-                }
-                inBlock = true;
-                key = null;
-            } else if (trimmed.equals(endMarker)) {
-                if (!inBlock) {
-                    throw new CustomException("Peer block " + name + " is closed without " + beginMarker);
-                }
-                if (key == null) {
-                    throw new CustomException("Peer block " + name + " has no PublicKey");
-                }
-                keys.add(key);
-                inBlock = false;
-            } else if (inBlock) {
-                Matcher matcher = PUBLIC_KEY_PATTERN.matcher(trimmed);
+        for (PeerBlock block : peerBlocks(lines)) {
+            if (!block.name().equals(name)) {
+                continue;
+            }
+            String key = null;
+            for (int i = block.begin() + 1; i < block.end(); i++) {
+                Matcher matcher = PUBLIC_KEY_PATTERN.matcher(lines.get(i).text().trim());
                 if (matcher.matches()) {
                     if (key != null) {
                         throw new CustomException("Peer block " + name + " has more than one PublicKey");
@@ -108,11 +104,22 @@ public final class VpnUtils {
                     key = matcher.group(1);
                 }
             }
-        }
-        if (inBlock) {
-            throw new CustomException("Peer block " + name + " has no " + endMarker);
+            if (key == null) {
+                throw new CustomException("Peer block " + name + " has no PublicKey");
+            }
+            keys.add(key);
         }
         return keys;
+    }
+
+    /**
+     * Checks that every {@code # BEGIN_PEER <name>} is followed by its {@code # END_PEER <name>} before any other
+     * marker: no nested, unclosed or unopened blocks, no markers without a name. Blocks may share a name.
+     *
+     * @throws CustomException naming the first problem and its line
+     */
+    public static void validatePeerBlocks(String content) {
+        peerBlocks(lines(content));
     }
 
     /**
@@ -150,28 +157,62 @@ public final class VpnUtils {
         }
     }
 
+    /**
+     * Removes every block named {@code name}. A blank line right before a block goes with it when the block is
+     * followed by a blank line or the end of the file (once the blocks are removed): the blank line separated the
+     * block from what was before it. When another line follows the block directly (blocks without blank lines
+     * between them), the blank line stays, separating what was before from that line. The other lines are kept as
+     * they are, with their line endings, so the file keeps its trailing newline.
+     *
+     * @throws CustomException when the peer blocks are broken ({@link #validatePeerBlocks(String)})
+     */
     public static String removePeerBlock(String content, String name) {
-        List<String> lines = Arrays.stream(content.split(System.lineSeparator())).toList();
-        List<String> result = new ArrayList<>();
-
-        boolean skip = false;
-        String beginMarker = beginPeerMarker(name);
-        String endMarker = endPeerMarker(name);
-
-        for (String line : lines) {
-            if (line.trim().equals(beginMarker)) {
-                skip = true;
-                continue;
+        List<Line> lines = lines(content);
+        boolean[] removed = new boolean[lines.size()];
+        List<PeerBlock> blocks = peerBlocks(lines).stream().filter(block -> block.name().equals(name)).toList();
+        for (PeerBlock block : blocks) {
+            Arrays.fill(removed, block.begin(), block.end() + 1, true);
+        }
+        for (PeerBlock block : blocks) {
+            int after = block.end() + 1;
+            while (after < lines.size() && removed[after]) {
+                after++;
             }
-            if (line.trim().equals(endMarker)) {
-                skip = false;
-                continue;
-            }
-            if (!skip) {
-                result.add(line);
+            boolean blankOrEndAfter = after == lines.size() || lines.get(after).text().isBlank();
+            int before = block.begin() - 1;
+            if (blankOrEndAfter && before >= 0 && !removed[before] && lines.get(before).text().isBlank()) {
+                removed[before] = true;
             }
         }
-        return result.stream().collect(Collectors.joining(System.lineSeparator()));
+        StringBuilder result = new StringBuilder(content.length());
+        for (int i = 0; i < lines.size(); i++) {
+            if (!removed[i]) {
+                result.append(lines.get(i).text()).append(lines.get(i).terminator());
+            }
+        }
+        return result.toString();
+    }
+
+    /**
+     * Appends a block from {@link #generatePeerBlock} after one blank line, in the line ending style of
+     * {@code content}. The existing content is not changed: a newline is added when it doesn't end with one, and the
+     * blank line only when it doesn't end with one, so the block never ends up on the previous line.
+     */
+    public static String appendPeerBlock(String content, String block) {
+        String separator = lineSeparatorOf(content);
+        StringBuilder result = new StringBuilder(content);
+        List<Line> lines = lines(content);
+        if (!lines.isEmpty()) {
+            Line last = lines.getLast();
+            if (last.terminator().isEmpty()) {
+                result.append(separator);
+            }
+            if (!last.text().isBlank()) {
+                result.append(separator);
+            }
+        }
+        result.append(LINE_TERMINATOR.matcher(block).replaceAll(separator));
+        return result.toString();
     }
 
     /**
@@ -191,7 +232,6 @@ public final class VpnUtils {
 
     public static String generatePeerBlock(VpnKeys keys, String clientConfigName, String clientIp) {
         return """
-                
                 %s
                 [Peer]
                 PublicKey = %s
@@ -245,11 +285,94 @@ public final class VpnUtils {
     }
 
     private static String beginPeerMarker(String clientConfigName) {
-        return "# BEGIN_PEER " + clientConfigName;
+        return "# " + BEGIN_PEER + " " + clientConfigName;
     }
 
     private static String endPeerMarker(String clientConfigName) {
-        return "# END_PEER " + clientConfigName;
+        return "# " + END_PEER + " " + clientConfigName;
+    }
+
+    /**
+     * {@code \r\n} when the first line ends with it, otherwise {@code \n}.
+     */
+    private static String lineSeparatorOf(String content) {
+        Matcher matcher = LINE_TERMINATOR.matcher(content);
+        return matcher.find() && matcher.group().equals("\r\n") ? "\r\n" : "\n";
+    }
+
+    /**
+     * The lines of {@code content}, each with its own line ending; the last one has none when the content doesn't
+     * end with a newline. Joining them gives back {@code content}.
+     */
+    private static List<Line> lines(String content) {
+        List<Line> lines = new ArrayList<>();
+        Matcher matcher = LINE_TERMINATOR.matcher(content);
+        int start = 0;
+        while (matcher.find()) {
+            lines.add(new Line(content.substring(start, matcher.start()), matcher.group()));
+            start = matcher.end();
+        }
+        if (start < content.length()) {
+            lines.add(new Line(content.substring(start), ""));
+        }
+        return lines;
+    }
+
+    /**
+     * The peer blocks, in file order.
+     *
+     * @throws CustomException when a marker has no name, a block is opened inside another one, is closed by a marker
+     *                         of another name, isn't closed, or a marker closes no block
+     */
+    private static List<PeerBlock> peerBlocks(List<Line> lines) {
+        List<PeerBlock> blocks = new ArrayList<>();
+        String openName = null;
+        int openLine = -1;
+        for (int i = 0; i < lines.size(); i++) {
+            Matcher matcher = PEER_MARKER.matcher(lines.get(i).text().trim());
+            if (!matcher.matches()) {
+                continue;
+            }
+            String marker = matcher.group(1);
+            String name = matcher.group(2) == null ? "" : matcher.group(2).trim();
+            if (name.isEmpty()) {
+                throw new CustomException("%s without a peer name on line %d".formatted(marker, i + 1));
+            }
+            if (marker.equals(BEGIN_PEER)) {
+                if (openName != null) {
+                    throw new CustomException("%s %s on line %d is not closed before %s %s on line %d"
+                            .formatted(BEGIN_PEER, openName, openLine + 1, BEGIN_PEER, name, i + 1));
+                }
+                openName = name;
+                openLine = i;
+            } else {
+                if (openName == null) {
+                    throw new CustomException("%s %s on line %d has no %s before it"
+                            .formatted(END_PEER, name, i + 1, BEGIN_PEER));
+                }
+                if (!openName.equals(name)) {
+                    throw new CustomException("%s %s on line %d is closed by %s %s on line %d"
+                            .formatted(BEGIN_PEER, openName, openLine + 1, END_PEER, name, i + 1));
+                }
+                blocks.add(new PeerBlock(name, openLine, i));
+                openName = null;
+            }
+        }
+        if (openName != null) {
+            throw new CustomException("%s %s on line %d has no %s"
+                    .formatted(BEGIN_PEER, openName, openLine + 1, END_PEER));
+        }
+        return blocks;
+    }
+
+    private record Line(String text, String terminator) {
+    }
+
+    /**
+     * @param begin index of the {@code BEGIN_PEER} line
+     * @param end   index of the {@code END_PEER} line
+     */
+    private record PeerBlock(String name, int begin, int end) {
     }
 
     private VpnUtils() {

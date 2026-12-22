@@ -17,7 +17,11 @@ Browser ──HTTPS──> Cloudflare Tunnel / reverse proxy ──HTTP──> W
 ```
 
 - **Storage**: the principal DB of the bot. Each principal (a former Telegram user, or `web`) holds a list of `{name, content}` configurations. New configurations are owned by the synthetic principal `web` (id `0`). The bot's other DBs (states, handlers) are no longer used and are left on disk untouched.
-- **Peers**: every configuration has a block in `wg0.conf` between `# BEGIN_PEER <ownerId>_<name>` and `# END_PEER <ownerId>_<name>`, the same naming as the bot used.
+- **Peers**: every configuration has a block in `wg0.conf` between `# BEGIN_PEER <ownerId>_<name>` and `# END_PEER <ownerId>_<name>`, the same naming as the bot used. A new block is appended after one blank line (on a new line even if the file doesn't end with a newline, in the file's line endings, `\n` or `\r\n`); a removed block takes the blank line right before it along only when the block is followed by a blank line or the end of the file (in a run of blocks without blank lines between them, the blank line before the run stays); every other line is kept as it was, trailing newline included. All blocks with the peer's name are removed.
+- **Editing `wg0.conf`** (`WireGuardConfigFile`):
+  - **Markers are checked** before every change: every `# BEGIN_PEER <name>` must be closed by `# END_PEER <name>` with the same name before the next marker (no nesting, no unclosed block, no `END_PEER` without its `BEGIN_PEER`, no marker without a name). This is checked on the current file before it is changed, and on the new content before it is written: a broken file is never rewritten. An add is then refused and changes nothing; a delete still revokes the peer (see Failures). The error, in the log, names the line; fix the file by hand.
+  - **Atomic replace**: the new content is written to a new file `wg0.conf.<random>.tmp` in the same directory, created with mode `0600` (exclusively, and written through the handle that created it), flushed to disk (`fsync`), then renamed over `wg0.conf` (and the directory is flushed too, where the OS supports it). So `wg0.conf` is always either the old or the new content, and ends up `0600`, owned by the service's user (root). The temporary file is deleted when anything fails before the rename; only a crash can leave a `wg0.conf.*.tmp` behind (delete it).
+  - **Backup**: before each change, the current `wg0.conf` is kept as `wg0.conf.bak` (one backup, replaced by every change; mode `0600` like `wg0.conf`, since it holds the same keys, and written the same atomic way). If the backup can't be written, the change is refused: a change is never made without the backup of the content before it. Putting back the previous file after a failed add doesn't replace the backup, which already holds that content. To undo the last change by hand: `cp -p /etc/wireguard/wg0.conf.bak /etc/wireguard/wg0.conf`, then apply it to the running interface with `wg syncconf wg0 <(wg-quick strip wg0)` (other peers stay connected). This doesn't change the configurations listed by the app, and putting back the backup from before a delete gives the deleted peer VPN access again (the backup keeps that peer until the next change).
 - **Applying changes**: a change goes both to `wg0.conf`, so that it survives a restart, and to the running interface with `wg set`, so the interface is never restarted and other users stay connected:
   - add: `wg set wg0 peer <public key> preshared-key <file> allowed-ips <ip>/32`. The preshared key is never put on a command line (command lines are logged and visible to other processes): it is written to a file created with mode `0600` next to `wg0.conf`, and deleted as soon as `wg` returns (only a crash in between can leave a `wg-psk-*.tmp` there; delete it);
   - delete: `wg set wg0 peer <public key> remove` for every public key in the peer's blocks in `wg0.conf` (all blocks of that name) and the key derived from the stored client configuration's private key, each once. So a peer the interface still has is removed even when its block is missing from `wg0.conf`, and removing a peer the interface doesn't have succeeds;
@@ -27,8 +31,8 @@ Browser ──HTTPS──> Cloudflare Tunnel / reverse proxy ──HTTP──> W
 - **Keys**: client keys are generated in the JVM (`WireGuardKeys`): an X25519 key pair from the JDK and a 32 byte preshared key from `SecureRandom`, in the same base64 format as `wg genkey` / `wg pubkey` / `wg genpsk`. No process is started for them, so keys never show up in process arguments or command logs.
 - **Concurrency**: changes are serialized by a lock in `VpnConfigService` (read-modify-write of both the DB and `wg0.conf`).
 - **Failures**: a failure never restarts the interface or touches other peers.
-  - Add: the peer is written to `wg0.conf`, then added to the interface. If `wg set` fails, the previous `wg0.conf` is put back and the peer is removed from the interface in case it was added partly. When the configuration can't be saved in the DB, its peer is deleted again.
-  - Delete: the peer is removed from the interface, then from `wg0.conf`, then the configuration from the DB. If the interface can't be changed, nothing is. If `wg0.conf` can't be written, the peer already has no access but would get it back on a restart of the interface: the delete fails, the configuration stays listed, and deleting it again finishes the job. So a failed delete can't leave a forgotten peer with VPN access.
+  - Add: the peer is written to `wg0.conf`, then added to the interface. If `wg set` fails, the previous `wg0.conf` is put back (through the same atomic write) and the peer is removed from the interface in case it was added partly. When the configuration can't be saved in the DB, its peer is deleted again.
+  - Delete: the peer is removed from the interface, then from `wg0.conf`, then the configuration from the DB. If the interface can't be changed, nothing is. If `wg0.conf` can't be written, the peer already has no access but would get it back on a restart of the interface: the delete fails, the configuration stays listed, and deleting it again finishes the job. So a failed delete can't leave a forgotten peer with VPN access. If `wg0.conf` can't be used at all (unreadable, broken markers anywhere in it, or an invalid `PublicKey` in the peer's block), the peer is still removed from the interface by the key derived from its stored configuration, but `wg0.conf` is left as it is and the delete fails: the configuration stays listed; fix `wg0.conf` by hand (see the error in the log) and delete again to finish. Without a stored key, nothing is changed.
 
 ### Web API
 
@@ -132,7 +136,7 @@ The deploy runs these steps:
 4. Writes the systemd unit, then stops the service gracefully (SIGTERM; Spring closes RocksDB) and archives the data directory to `$REMOTE_DIR/backups/data-<time>.tar.gz` (the last 10 are kept).
 5. Swaps the jar, keeping the previous one as `wireguard-vpn.jar.prev`, and starts the service. It then waits until the page answers, and shows the journal and log tail if it doesn't.
 
-The service runs as root (it edits `/etc/wireguard` and runs `wg set`; it never runs `wg-quick`), like `vpn-bot.service`, with `WorkingDirectory=$REMOTE_DIR`, `Restart=on-failure` and `RestartPreventExitStatus=77`.
+The service runs as root (it edits `/etc/wireguard`, where it also creates its temporary files and `wg0.conf.bak`, and runs `wg set`; it never runs `wg-quick`), like `vpn-bot.service`, with `WorkingDirectory=$REMOTE_DIR`, `Restart=on-failure` and `RestartPreventExitStatus=77`.
 
 To go back to the bot: `systemctl disable --now wireguard-vpn && systemctl enable --now vpn-bot`.
 
@@ -172,7 +176,7 @@ src/main/java/com/dskroba/vpn/
 ├── service/                # VpnService (wg0.conf, wg set), VpnConfigService (configs)
 ├── storage/                # RocksDB key-value storage
 ├── web/                    # WebServer, AuthService, FailedLoginCounter
-└── utils/                  # IP allocation, peer blocks, QR codes, key generation, wg commands, process execution
+└── utils/                  # IP allocation, peer blocks, wg0.conf writes, QR codes, key generation, wg commands, process execution
 src/main/resources/web/     # index.html, app.js, app.css
 devops/                     # deploy.sh, deploy-remote.sh, logback template, example properties
 ```

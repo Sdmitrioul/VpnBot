@@ -4,16 +4,12 @@ import com.dskroba.vpn.exception.CustomException;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.attribute.PosixFilePermission;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.util.List;
 import java.util.Objects;
-import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
@@ -36,7 +32,6 @@ public class WireGuardCli {
     private static final Pattern KEY = Pattern.compile("[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=");
     private static final String OCTET = "(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])";
     private static final Pattern IPV4 = Pattern.compile("(?:" + OCTET + "\\.){3}" + OCTET);
-    private static final Set<PosixFilePermission> OWNER_ONLY = PosixFilePermissions.fromString("rw-------");
 
     private final String vpnInterface;
     private final Path keyFileDirectory;
@@ -116,7 +111,7 @@ public class WireGuardCli {
     private Path writeKeyFile(String presharedKey) {
         Path file;
         try {
-            file = createOwnerOnlyFile();
+            file = OwnerOnlyFiles.createTempFile(keyFileDirectory, "wg-psk-", ".tmp");
         } catch (IOException | RuntimeException e) {
             throw new CustomException("Unable to create a preshared key file in " + keyFileDirectory, e);
         }
@@ -127,26 +122,6 @@ public class WireGuardCli {
             deleteKeyFile(file);
             throw new CustomException("Unable to write the preshared key file " + file, e);
         }
-    }
-
-    /**
-     * Creates the file with owner-only permissions from the start: there is no moment when others could open it.
-     */
-    private Path createOwnerOnlyFile() throws IOException {
-        if (keyFileDirectory.getFileSystem().supportedFileAttributeViews().contains("posix")) {
-            return Files.createTempFile(keyFileDirectory, "wg-psk-", ".tmp",
-                    PosixFilePermissions.asFileAttribute(OWNER_ONLY));
-        }
-        // not POSIX (not a WireGuard server): restrict it as far as the file system allows
-        Path file = Files.createTempFile(keyFileDirectory, "wg-psk-", ".tmp");
-        File asFile = file.toFile();
-        boolean restricted = asFile.setReadable(false, false) & asFile.setReadable(true, true)
-                & asFile.setWritable(false, false) & asFile.setWritable(true, true)
-                & asFile.setExecutable(false, false);
-        if (!restricted) {
-            log.warn("Unable to restrict the permissions of {}", file);
-        }
-        return file;
     }
 
     private static void deleteKeyFile(Path file) {

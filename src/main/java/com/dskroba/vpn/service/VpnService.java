@@ -6,21 +6,17 @@ import com.dskroba.vpn.type.VpnServerConfiguration;
 import com.dskroba.vpn.utils.CommandRunner;
 import com.dskroba.vpn.utils.VpnUtils;
 import com.dskroba.vpn.utils.WireGuardCli;
+import com.dskroba.vpn.utils.WireGuardConfigFile;
 import com.dskroba.vpn.utils.WireGuardKeys;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.io.FileNotFoundException;
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.StandardCopyOption;
 import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
@@ -39,6 +35,7 @@ public class VpnService {
 
     private final Lock updateLock = new ReentrantLock();
     private final Path mainConfigurationFile;
+    private final WireGuardConfigFile configurationFile;
     private final VpnServerConfiguration serverConfiguration;
     private final WireGuardCli wireGuard;
 
@@ -51,11 +48,12 @@ public class VpnService {
      */
     public VpnService(String mainConfigurationFile, VpnServerConfiguration serverConfiguration,
                       CommandRunner commandRunner) {
-        this.mainConfigurationFile = Paths.get(mainConfigurationFile);
+        this.configurationFile = new WireGuardConfigFile(Paths.get(mainConfigurationFile));
+        this.mainConfigurationFile = configurationFile.path();
         this.serverConfiguration = serverConfiguration;
         // the preshared key file goes next to the server configuration, which holds the same key
         this.wireGuard = new WireGuardCli(serverConfiguration.vpnInterface(),
-                this.mainConfigurationFile.toAbsolutePath().getParent(), commandRunner);
+                this.mainConfigurationFile.getParent(), commandRunner);
         log.info("Vpn configuration is {}", serverConfiguration);
     }
 
@@ -68,24 +66,28 @@ public class VpnService {
      * Every public key of the peer's blocks in the file is removed from the interface, and so are the
      * {@code knownPublicKeys} (e.g. derived from the stored client configuration), each once: the interface may have
      * a peer the file no longer has, e.g. after the file was restored by hand.
+     * <p>
+     * When the file can't be used (it can't be read, its peer blocks are broken, or a block of the peer has an
+     * invalid key), it isn't changed, but the peer still loses VPN access: the {@code knownPublicKeys} are removed from
+     * the interface, then this throws, so that the delete is repeated once the file is fixed by hand.
      *
-     * @throws CustomException when a block of the peer is broken or has an invalid key: nothing is changed
+     * @throws CustomException when a known public key is invalid (nothing is changed), or the file can't be used
      */
     public void deleteUserConfig(String userConfiguration, Collection<String> knownPublicKeys) {
         updateLock.lock();
         try {
-            String content = mainConfigurationFileContent();
-            List<String> fileKeys = VpnUtils.peerPublicKeys(content, userConfiguration);
-            for (String publicKey : fileKeys) {
-                if (!WireGuardCli.isValidKey(publicKey)) {
-                    throw new CustomException("Peer %s in %s has an invalid PublicKey, remove it by hand"
-                            .formatted(userConfiguration, mainConfigurationFile));
-                }
-            }
             for (String publicKey : knownPublicKeys) {
                 if (!WireGuardCli.isValidKey(publicKey)) {
                     throw new CustomException("Invalid public key given for peer " + userConfiguration);
                 }
+            }
+            String content;
+            List<String> fileKeys;
+            try {
+                content = mainConfigurationFileContent();
+                fileKeys = filePublicKeys(content, userConfiguration);
+            } catch (CustomException fileProblem) {
+                throw revokeByKnownKeysOnly(userConfiguration, knownPublicKeys, fileProblem);
             }
             Set<String> publicKeys = new LinkedHashSet<>(fileKeys);
             publicKeys.addAll(knownPublicKeys);
@@ -119,6 +121,50 @@ public class VpnService {
     }
 
     /**
+     * @throws CustomException when a block of the peer is broken or has an invalid key
+     */
+    private List<String> filePublicKeys(String content, String userConfiguration) {
+        List<String> fileKeys = VpnUtils.peerPublicKeys(content, userConfiguration);
+        for (String publicKey : fileKeys) {
+            if (!WireGuardCli.isValidKey(publicKey)) {
+                throw new CustomException("Peer %s in %s has an invalid PublicKey, remove it by hand"
+                        .formatted(userConfiguration, mainConfigurationFile));
+            }
+        }
+        return fileKeys;
+    }
+
+    /**
+     * Removes the peer from the interface by the keys known outside the file, which can't be used: an unrelated block
+     * broken by hand must not keep a leaked configuration from being revoked. The file is never rewritten then.
+     *
+     * @return the exception to throw: the delete isn't finished until the file is fixed and the delete repeated
+     */
+    private CustomException revokeByKnownKeysOnly(String userConfiguration, Collection<String> knownPublicKeys,
+                                                  CustomException fileProblem) {
+        if (knownPublicKeys.isEmpty()) {
+            log.error("Peer {} is not removed: {} can't be used and the peer's public key is unknown, "
+                    + "fix the file by hand and delete again", userConfiguration, mainConfigurationFile, fileProblem);
+            return new CustomException("Peer %s is not removed: %s can't be used, fix it by hand and delete again"
+                    .formatted(userConfiguration, mainConfigurationFile), fileProblem);
+        }
+        try {
+            for (String publicKey : new LinkedHashSet<>(knownPublicKeys)) {
+                wireGuard.removePeer(publicKey);
+            }
+        } catch (RuntimeException e) {
+            e.addSuppressed(fileProblem);
+            throw e;
+        }
+        log.error("Peer {} is removed from {} by its known public key, but {} can't be used and is not changed: "
+                        + "fix the file by hand and delete again to finish",
+                userConfiguration, wireGuard.vpnInterface(), mainConfigurationFile, fileProblem);
+        return new CustomException(("Peer %s is removed from %s, but %s can't be changed: fix it by hand and delete "
+                + "again to finish").formatted(userConfiguration, wireGuard.vpnInterface(), mainConfigurationFile),
+                fileProblem);
+    }
+
+    /**
      * Writes the peer to the file, then adds it to the interface. If the interface can't be changed, the previous
      * file is put back and the peer removed from the interface in case it was added partly.
      */
@@ -132,7 +178,7 @@ public class VpnService {
             String clientConfigFile = VpnUtils.generateUserConfig(keys, clientIp, serverConfiguration);
             byte[] png = VpnUtils.generateQrPng(clientConfigFile);
             String newPeerBlock = VpnUtils.generatePeerBlock(keys, configurationName, clientIp);
-            updateMainConfigurationFile(mainConfiguration + newPeerBlock);
+            updateMainConfigurationFile(VpnUtils.appendPeerBlock(mainConfiguration, newPeerBlock));
             try {
                 wireGuard.addPeer(keys.publicKey(), keys.presharedKey(), clientIp);
             } catch (RuntimeException e) {
@@ -162,7 +208,8 @@ public class VpnService {
             cause.addSuppressed(e);
         }
         try {
-            updateMainConfigurationFile(previousContent);
+            // the backup already holds previousContent: it isn't replaced by the failed change
+            configurationFile.restore(previousContent);
         } catch (RuntimeException e) {
             log.error("Unable to restore the previous server configuration, remove peer {} from {} by hand",
                     configurationName, mainConfigurationFile, e);
@@ -170,33 +217,22 @@ public class VpnService {
         }
     }
 
+    /**
+     * Keeps the current file as {@code <file>.bak}, then replaces it atomically.
+     *
+     * @throws CustomException when the content's peer blocks are broken, or the backup or the file can't be written:
+     *                         the file is not changed then
+     */
     private void updateMainConfigurationFile(String content) {
-        try {
-            Path tempFile = Files.createTempFile("wg-config", ".tmp");
-            Files.writeString(tempFile, content);
-            Files.move(tempFile, mainConfigurationFile,
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE);
-        } catch (IOException e) {
-            log.error("Error saving new file: {}", mainConfigurationFile, e);
-            throw new CustomException("Error saving new file", e);
-        }
+        configurationFile.write(content);
     }
 
+    /**
+     * @throws CustomException when the file can't be read or its peer blocks are broken: no change is made to a
+     *                         file that is broken already
+     */
     private String mainConfigurationFileContent() {
-        return new String(readFile(mainConfigurationFile)
-                .orElseThrow(() -> new CustomException("Configuration file must be present!")));
-    }
-
-    private static Optional<byte[]> readFile(Path file) {
-        try {
-            return Optional.of(Files.readAllBytes(file));
-        } catch (FileNotFoundException e) {
-            log.error("Unable to find file: {}", file, e);
-        } catch (IOException e) {
-            log.error("IO exception reading: {}", file, e);
-        }
-        return Optional.empty();
+        return configurationFile.read();
     }
 
     public record UserConfiguration(byte[] file, byte[] image) {

@@ -73,7 +73,10 @@ class VpnServiceTest {
         assertEquals(PosixFilePermissions.fromString("rw-------"), seen.permissions());
         assertEquals(directory, keyFile.getParent(), "created next to the server configuration");
         assertFalse(Files.exists(keyFile), "deleted after wg ran");
-        assertEquals(List.of(configurationFile), filesIn(directory));
+        assertEquals(List.of(configurationFile, backupFile()), filesIn(directory));
+        assertEquals(SERVER_CONFIGURATION, Files.readString(backupFile()));
+        assertEquals(PosixFilePermissions.fromString("rw-------"), Files.getPosixFilePermissions(backupFile()));
+        assertEquals(PosixFilePermissions.fromString("rw-------"), Files.getPosixFilePermissions(configurationFile));
     }
 
     @Test
@@ -98,7 +101,8 @@ class VpnServiceTest {
         assertEquals(2, wg.commands.size());
         String publicKey = wg.commands.getFirst().get(4);
         assertEquals(List.of("wg", "set", "wg0", "peer", publicKey, "remove"), wg.last());
-        assertEquals(List.of(configurationFile), filesIn(directory), "the key file is deleted");
+        assertEquals(List.of(configurationFile, backupFile()), filesIn(directory), "the key file is deleted");
+        assertEquals(SERVER_CONFIGURATION, Files.readString(backupFile()), "the failed change isn't backed up");
     }
 
     @Test
@@ -109,7 +113,8 @@ class VpnServiceTest {
 
         assertEquals(1, e.getSuppressed().length);
         assertEquals(SERVER_CONFIGURATION, Files.readString(configurationFile));
-        assertEquals(List.of(configurationFile), filesIn(directory));
+        assertEquals(List.of(configurationFile, backupFile()), filesIn(directory));
+        assertEquals(SERVER_CONFIGURATION, Files.readString(backupFile()));
     }
 
     @Test
@@ -126,6 +131,104 @@ class VpnServiceTest {
         String after = Files.readString(configurationFile);
         assertEquals(List.of(), VpnUtils.peerPublicKeys(after, "0_iphone"));
         assertEquals(List.of(laptopKey), VpnUtils.peerPublicKeys(after, "0_laptop"));
+        assertEquals(before, Files.readString(backupFile()));
+
+        service.deleteUserConfig("0_laptop", Set.of());
+
+        assertEquals(SERVER_CONFIGURATION, Files.readString(configurationFile), "no blank lines are left behind");
+    }
+
+    @Test
+    void addedPeerStartsOnItsOwnLine() throws IOException {
+        for (String original : new String[]{SERVER_CONFIGURATION.stripTrailing(),
+                SERVER_CONFIGURATION.replace("\n", "\r\n")}) {
+            Files.writeString(configurationFile, original);
+
+            service.createUserConfiguration("0_iphone");
+
+            String content = Files.readString(configurationFile);
+            VpnUtils.validatePeerBlocks(content);
+            String separator = original.contains("\r\n") ? "\r\n" : "\n";
+            assertTrue(content.startsWith(original.stripTrailing() + separator + separator
+                    + "# BEGIN_PEER 0_iphone" + separator), content);
+            assertTrue(content.endsWith("# END_PEER 0_iphone" + separator), content);
+
+            service.deleteUserConfig("0_iphone", Set.of());
+
+            assertEquals(original.stripTrailing() + separator, Files.readString(configurationFile));
+        }
+    }
+
+    @Test
+    void refusesToChangeAFileWithUnbalancedMarkers() throws IOException {
+        String broken = SERVER_CONFIGURATION + """
+
+                # BEGIN_PEER 0_laptop
+                [Peer]
+                PublicKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+                AllowedIPs = 10.7.0.2/32
+                # END_PEER 0_tablet
+                """;
+        Files.writeString(configurationFile, broken);
+
+        assertThrows(CustomException.class, () -> service.createUserConfiguration("0_iphone"));
+
+        assertEquals(List.of(), wg.commands, "an add is refused");
+        assertThrows(CustomException.class, () -> service.deleteUserConfig("0_iphone", Set.of()));
+        assertEquals(List.of(), wg.commands, "without a known key, nothing can be removed");
+        assertEquals(broken, Files.readString(configurationFile));
+        assertEquals(List.of(configurationFile), filesIn(directory), "no backup or temporary file");
+    }
+
+    @Test
+    void deleteRevokesByTheKnownKeyWhenTheFileIsBroken() throws IOException {
+        String knownKey = WireGuardKeys.generate().publicKey();
+        String broken = SERVER_CONFIGURATION + """
+
+                # BEGIN_PEER 0_iphone
+                [Peer]
+                PublicKey = %s
+                AllowedIPs = 10.7.0.2/32
+                # END_PEER 0_iphone
+
+                # BEGIN_PEER 0_laptop
+                [Peer]
+                PublicKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+                AllowedIPs = 10.7.0.3/32
+                """.formatted(knownKey);
+        Files.writeString(configurationFile, broken);
+
+        CustomException e = assertThrows(CustomException.class,
+                () -> service.deleteUserConfig("0_iphone", Set.of(knownKey)));
+
+        assertTrue(e.getMessage().contains("fix it by hand"), e.getMessage());
+        assertEquals(List.of(List.of("wg", "set", "wg0", "peer", knownKey, "remove")), wg.commands,
+                "the peer loses VPN access although the file can't be changed");
+        assertEquals(broken, Files.readString(configurationFile), "a broken file is never rewritten");
+        assertEquals(List.of(configurationFile), filesIn(directory));
+
+        // once the file is fixed, deleting again finishes the job
+        Files.writeString(configurationFile, broken + "# END_PEER 0_laptop\n");
+        wg.commands.clear();
+
+        service.deleteUserConfig("0_iphone", Set.of(knownKey));
+
+        assertEquals(List.of(List.of("wg", "set", "wg0", "peer", knownKey, "remove")), wg.commands);
+        assertEquals(List.of(), VpnUtils.peerPublicKeys(Files.readString(configurationFile), "0_iphone"));
+    }
+
+    @Test
+    void failedLiveRevocationWithABrokenFileKeepsBothProblems() throws IOException {
+        String knownKey = WireGuardKeys.generate().publicKey();
+        String broken = SERVER_CONFIGURATION + "# END_PEER 0_laptop\n";
+        Files.writeString(configurationFile, broken);
+        wg.failWhen = command -> true;
+
+        CommandException e = assertThrows(CommandException.class,
+                () -> service.deleteUserConfig("0_iphone", Set.of(knownKey)));
+
+        assertEquals(1, e.getSuppressed().length);
+        assertEquals(broken, Files.readString(configurationFile));
     }
 
     @Test
@@ -296,9 +399,13 @@ class VpnServiceTest {
         }
     }
 
+    private Path backupFile() {
+        return directory.resolve("wg0.conf.bak");
+    }
+
     private static List<Path> filesIn(Path directory) throws IOException {
         try (Stream<Path> files = Files.list(directory)) {
-            return files.toList();
+            return files.sorted().toList();
         }
     }
 }
