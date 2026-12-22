@@ -56,16 +56,46 @@ public class VpnService {
             byte[] png = VpnUtils.generateQrPng(clientConfigFile);
             String newPeerBlock = VpnUtils.generatePeerBlock(keys, configurationName, clientIp);
             updateMainConfigurationFile(mainConfiguration + newPeerBlock);
-            reloadClients();
+            try {
+                reloadClients();
+            } catch (RuntimeException e) {
+                restoreMainConfigurationFile(mainConfiguration, configurationName, e);
+                throw e;
+            }
             return new UserConfiguration(clientConfigFile.getBytes(StandardCharsets.UTF_8), png);
         } finally {
             updateLock.unlock();
         }
     }
 
+    /**
+     * Restarts the interface. A failed {@code down} doesn't stop the {@code up}: the interface may already be down,
+     * e.g. after an earlier {@code up} failed. A failed {@code up} throws, and the interface is then down.
+     */
     private void reloadClients() {
-        exec("wg-quick down %s && wg-quick up %s"
-                .formatted(serverConfiguration.vpnInterface(), serverConfiguration.vpnInterface()));
+        String vpnInterface = serverConfiguration.vpnInterface();
+        try {
+            exec("wg-quick", "down", vpnInterface);
+        } catch (CustomException e) {
+            log.warn("Unable to bring {} down, bringing it up anyway: {}", vpnInterface, e.getMessage());
+        }
+        exec("wg-quick", "up", vpnInterface);
+    }
+
+    /**
+     * Puts back the server configuration from before a peer was added, so that the peer doesn't get VPN access
+     * later without its client configuration being stored, and tries to bring the interface up with it.
+     */
+    private void restoreMainConfigurationFile(String previousContent, String configurationName, RuntimeException cause) {
+        log.error("Unable to apply peer {}, restoring the previous server configuration", configurationName, cause);
+        try {
+            updateMainConfigurationFile(previousContent);
+            reloadClients();
+        } catch (RuntimeException e) {
+            log.error("Unable to restore the previous server configuration, check {} and the interface",
+                    mainConfigurationFile, e);
+            cause.addSuppressed(e);
+        }
     }
 
     private void removeUserFromVpnConfigurationFile(String userConfiguration) {
