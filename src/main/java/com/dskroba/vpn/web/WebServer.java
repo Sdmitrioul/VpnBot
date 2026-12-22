@@ -38,8 +38,8 @@ import static com.dskroba.vpn.base.Utils.shutdownExecutorService;
  * POST   /api/auth/login                 {"username": "...", "password": "..."} -> session cookie
  * POST   /api/auth/logout
  * GET    /api/configs                    list, with the peers' latest handshake and transfer
- * POST   /api/configs                    {"name": "..."} -> created config
- * GET    /api/configs/{ownerId}/{name}   config with its QR code
+ * POST   /api/configs                    {"name": "..."} -> created config with its QR code, the only time it is shown
+ * GET    /api/configs/{ownerId}/{name}   410 Gone: private keys are not stored, a config can't be shown again
  * DELETE /api/configs/{ownerId}/{name}
  * GET    /api/reconcile                  differences between the DB, the server configuration and the interface
  * GET    /, /app.js, /app.css            the page
@@ -195,7 +195,9 @@ public final class WebServer extends AbstractBean {
                 requireSession(exchange);
                 ConfigId id = ConfigId.parse(path.substring(CONFIGS_PATH.length() + 1));
                 switch (method) {
-                    case "GET" -> sendJson(exchange, 200, details(configService.get(id.ownerId(), id.name())));
+                    case "GET" -> throw new ApiException(410, "Configs are shown only once, when they are created: "
+                            + "their private keys are not stored. If a device lost its config, delete it and create "
+                            + "a new one.");
                     case "DELETE" -> {
                         configService.delete(id.ownerId(), id.name());
                         log.info("Config '{}' of owner {} deleted from {}", id.name(), id.ownerId(), client(exchange));
@@ -232,6 +234,7 @@ public final class WebServer extends AbstractBean {
         ConfigSummary summary = config.summary();
         Activity activity = config.activity();
         return new ConfigListEntry(summary.ownerId(), summary.owner(), summary.name(), summary.address(),
+                summary.publicKey(),
                 activity == null ? null : activity.live(),
                 activity == null ? null : activity.lastHandshake(),
                 activity == null ? null : activity.rxBytes(),
@@ -305,7 +308,7 @@ public final class WebServer extends AbstractBean {
     private static ConfigResponse details(ConfigDetails details) {
         ConfigSummary summary = details.summary();
         return new ConfigResponse(summary.ownerId(), summary.owner(), summary.name(), summary.address(),
-                summary.name() + ".conf",
+                summary.publicKey(), summary.name() + ".conf",
                 new String(details.conf(), StandardCharsets.UTF_8),
                 Base64.getEncoder().encodeToString(details.png()));
     }
@@ -429,7 +432,10 @@ public final class WebServer extends AbstractBean {
     private record LoginFailure(String error, int attemptsLeft) {
     }
 
-    private record ConfigResponse(long ownerId, String owner, String name, String address,
+    /**
+     * A config just created, with its private key: sent once.
+     */
+    private record ConfigResponse(long ownerId, String owner, String name, String address, String publicKey,
                                   String confFileName, String conf, String pngBase64) {
     }
 
@@ -437,7 +443,8 @@ public final class WebServer extends AbstractBean {
      * @param live          whether the running interface has the peer; {@code null} when unknown
      * @param lastHandshake seconds since the epoch, {@code 0} for never; {@code null} when unknown or not live
      */
-    private record ConfigListEntry(long ownerId, String owner, String name, String address, Boolean live,
+    private record ConfigListEntry(long ownerId, String owner, String name, String address, String publicKey,
+                                   Boolean live,
                                    Long lastHandshake, Long rxBytes, Long txBytes) {
     }
 

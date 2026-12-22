@@ -92,10 +92,11 @@ class ReconciliationTest {
                 List.of(block("0_iphone", other, "10.7.0.2/32"), block("0_laptop", laptop, "10.7.0.3/32")),
                 live(other, List.of("10.7.0.2/32"), laptop, List.of("10.7.0.3/32")));
 
-        // the laptop has no derivable key: its block's key finds it on the interface
+        // the laptop has no stored key: its block's key finds it on the interface, and the missing key is reported
         assertEquals(List.of(new Difference(Kind.KEY_MISMATCH, 0L, "web", "iphone", iphone,
                         "Block 0_iphone in wg0.conf has PublicKey " + other + ", but the stored config's key is "
-                                + iphone)),
+                                + iphone),
+                        new Difference(Kind.INVALID_PEER, 0L, "web", "laptop", null, NO_KEY_MESSAGE)),
                 report.differences());
     }
 
@@ -179,9 +180,15 @@ class ReconciliationTest {
         Report report = compare(List.of(db(0, "web", "iphone", null)), List.of(), Map.of());
 
         assertEquals(List.of(new Difference(Kind.MISSING_PEER, 0L, "web", "iphone", null,
-                "In the DB but not in wg0.conf and not on wg0 (its public key is unknown: the stored config has "
-                        + "no valid PrivateKey)")), report.differences());
+                        "In the DB but not in wg0.conf and not on wg0 (its public key is unknown: the DB has none "
+                                + "for it)"),
+                        new Difference(Kind.INVALID_PEER, 0L, "web", "iphone", null, NO_KEY_MESSAGE.replace("laptop",
+                                "iphone"))),
+                report.differences());
     }
+
+    private static final String NO_KEY_MESSAGE = "The DB has no valid public key for it: it is matched to wg0.conf by "
+            + "block 0_laptop only, and deleting it removes only the peer of that block";
 
     private static Report compare(List<DbPeer> db, List<ServerPeer> file, Map<String, List<String>> live) {
         return Reconciliation.compare("wg0", "wg0.conf", db, file, live);

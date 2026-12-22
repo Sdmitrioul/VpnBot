@@ -53,6 +53,7 @@
                     <th>Name</th>
                     <th>Owner</th>
                     <th>Address</th>
+                    <th title="The client's public key; its private key is not stored">Public key</th>
                     <th title="Latest handshake on the running interface">Last handshake</th>
                     <th title="Received / sent by the server, since the interface came up">Transfer</th>
                     <th class="row-actions"><span class="visually-hidden">Actions</span></th>
@@ -68,11 +69,13 @@
 <dialog id="view-dialog">
     <h2 id="view-title"></h2>
     <p class="muted" id="view-subtitle"></p>
+    <p class="warning once" role="alert">This is shown only once — save it or scan it now. The private key is not
+        stored, so this config can't be shown or downloaded again.</p>
     <img id="view-qr" alt="QR code of the config" width="300" height="300">
     <p class="muted hint">Scan it with the WireGuard app, or download the file. Treat it as a password.</p>
     <div class="actions">
         <button id="download" type="button">Download .conf</button>
-        <button type="button" class="secondary" data-close>Close</button>
+        <button id="close-created" type="button" class="secondary">Close</button>
     </div>
 </dialog>
 

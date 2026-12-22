@@ -5,6 +5,8 @@ import com.dskroba.vpn.exception.RepositoryException;
 import com.google.common.io.Files;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.rocksdb.CompactRangeOptions;
+import org.rocksdb.FlushOptions;
 import org.rocksdb.Options;
 import org.rocksdb.RocksDB;
 import org.rocksdb.RocksDBException;
@@ -105,6 +107,24 @@ public final class PermanentStorage<K, V> implements KeyValueStorage<K, V>, Auto
             throw new RepositoryException("Error retrieving all values", e);
         }
         return result;
+    }
+
+    /**
+     * Flushes the memtable, so that the write-ahead log holding the previous writes is no longer needed and is
+     * deleted, then compacts every level, the last one included, so that older versions of the values are dropped
+     * and the files that held them deleted.
+     */
+    @Override
+    public void compact() {
+        try (FlushOptions flushOptions = new FlushOptions().setWaitForFlush(true);
+             CompactRangeOptions compactOptions = new CompactRangeOptions()
+                     .setBottommostLevelCompaction(CompactRangeOptions.BottommostLevelCompaction.kForce)) {
+            db.flush(flushOptions);
+            db.compactRange(db.getDefaultColumnFamily(), null, null, compactOptions);
+        } catch (RocksDBException e) {
+            log.error("Error compacting RocksDB, cause: {}, message: {}", e.getCause(), e.getMessage());
+            throw new RepositoryException("Error compacting", e);
+        }
     }
 
     @Override

@@ -201,7 +201,8 @@ public class VpnService {
                 throw e;
             }
             log.info("Peer {} added to {} with {}/32", configurationName, wireGuard.vpnInterface(), clientIp);
-            return new UserConfiguration(clientConfigFile.getBytes(StandardCharsets.UTF_8), png);
+            return new UserConfiguration(clientConfigFile.getBytes(StandardCharsets.UTF_8), png, keys.publicKey(),
+                    clientIp);
         } finally {
             updateLock.unlock();
         }
@@ -285,6 +286,15 @@ public class VpnService {
         return configurationFile.read();
     }
 
-    public record UserConfiguration(byte[] file, byte[] image) {
+    /**
+     * A new client configuration. Only {@code publicKey} and {@code address} are meant to be stored: {@code file} and
+     * {@code image} carry the client's private key and are shown once.
+     *
+     * @param file      the client configuration, with its private key
+     * @param image     its QR code, PNG
+     * @param publicKey the client's public key
+     * @param address   the client's address, without prefix length, e.g. {@code 10.7.0.2}
+     */
+    public record UserConfiguration(byte[] file, byte[] image, String publicKey, String address) {
     }
 }

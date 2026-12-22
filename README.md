@@ -1,6 +1,6 @@
 # WireGuard VPN configs
 
-A small web app on the VPN entry node for managing WireGuard client configurations: list them (with each peer's last handshake and transfer), create one (with a QR code and a `.conf` download), delete them, and check that the DB, `wg0.conf` and the running interface agree. It replaces the former Telegram bot and keeps the bot's RocksDB storage, so configurations created from the bot are still listed and can be deleted.
+A small web app on the VPN entry node for managing WireGuard client configurations: list them (with each peer's last handshake and transfer), create one (its QR code and `.conf` download are shown once, at creation: private keys are not stored), delete them, and check that the DB, `wg0.conf` and the running interface agree. It replaces the former Telegram bot and keeps the bot's RocksDB storage, so configurations created from the bot are still listed and can be deleted.
 
 ---
 
@@ -16,7 +16,7 @@ Browser ──HTTPS──> Cloudflare Tunnel / reverse proxy ──HTTP──> W
                                                              VpnService ──> wg0.conf + wg set / wg show (WireGuardCli)
 ```
 
-- **Storage**: the principal DB of the bot. Each principal (a former Telegram user, or `web`) holds a list of `{name, content}` configurations. New configurations are owned by the synthetic principal `web` (id `0`). The bot's other DBs (states, handlers) are no longer used and are left on disk untouched.
+- **Storage**: the principal DB of the bot. Each principal (a former Telegram user, or `web`) holds a list of configurations `{name, publicKey, address, content}`: the client's public key, its address (e.g. `10.7.0.2`) and, in `content`, a placeholder without any key, for older versions (see [Private keys are not stored](#private-keys-are-not-stored)). The client's private key and the preshared key are never stored. New configurations are owned by the synthetic principal `web` (id `0`). The bot's other DBs (states, handlers) are no longer used and are left on disk untouched.
 - **Peers**: every configuration has a block in `wg0.conf` between `# BEGIN_PEER <ownerId>_<name>` and `# END_PEER <ownerId>_<name>`, the same naming as the bot used. A new block is appended after one blank line (on a new line even if the file doesn't end with a newline, in the file's line endings, `\n` or `\r\n`); a removed block takes the blank line right before it along only when the block is followed by a blank line or the end of the file (in a run of blocks without blank lines between them, the blank line before the run stays); every other line is kept as it was, trailing newline included. All blocks with the peer's name are removed.
 - **Editing `wg0.conf`** (`WireGuardConfigFile`):
   - **Markers are checked** before every change: every `# BEGIN_PEER <name>` must be closed by `# END_PEER <name>` with the same name before the next marker (no nesting, no unclosed block, no `END_PEER` without its `BEGIN_PEER`, no marker without a name). This is checked on the current file before it is changed, and on the new content before it is written: a broken file is never rewritten. An add is then refused and changes nothing; a delete still revokes the peer (see Failures). The error, in the log, names the line; fix the file by hand.
@@ -24,7 +24,7 @@ Browser ──HTTPS──> Cloudflare Tunnel / reverse proxy ──HTTP──> W
   - **Backup**: before each change, the current `wg0.conf` is kept as `wg0.conf.bak` (one backup, replaced by every change; mode `0600` like `wg0.conf`, since it holds the same keys, and written the same atomic way). If the backup can't be written, the change is refused: a change is never made without the backup of the content before it. Putting back the previous file after a failed add doesn't replace the backup, which already holds that content. To undo the last change by hand: `cp -p /etc/wireguard/wg0.conf.bak /etc/wireguard/wg0.conf`, then apply it to the running interface with `wg syncconf wg0 <(wg-quick strip wg0)` (other peers stay connected). This doesn't change the configurations listed by the app, and putting back the backup from before a delete gives the deleted peer VPN access again (the backup keeps that peer until the next change).
 - **Applying changes**: a change goes both to `wg0.conf`, so that it survives a restart, and to the running interface with `wg set`, so the interface is never restarted and other users stay connected:
   - add: `wg set wg0 peer <public key> preshared-key <file> allowed-ips <ip>/32`. The preshared key is never put on a command line (command lines are logged and visible to other processes): it is written to a file created with mode `0600` next to `wg0.conf`, and deleted as soon as `wg` returns (only a crash in between can leave a `wg-psk-*.tmp` there; delete it);
-  - delete: `wg set wg0 peer <public key> remove` for every public key in the peer's blocks in `wg0.conf` (all blocks of that name) and the key derived from the stored client configuration's private key, each once. So a peer the interface still has is removed even when its block is missing from `wg0.conf`, and removing a peer the interface doesn't have succeeds;
+  - delete: `wg set wg0 peer <public key> remove` for every public key in the peer's blocks in `wg0.conf` (all blocks of that name) and the configuration's stored public key, each once. So a peer the interface still has is removed even when its block is missing from `wg0.conf`, and removing a peer the interface doesn't have succeeds;
   - public keys, addresses and the interface name are validated before they go on a command line.
   - unlike `wg-quick up`, `wg set` adds no routes: client addresses must be inside the interface's subnet (`Address` in `[Interface]`, e.g. `10.7.0.1/24`), which is routed to the interface already. The allocation guarantees it (see Client addresses).
 - **Client addresses** (`ClientAddressAllocator`): a new client gets the lowest free address of the server's subnet, read from `wg0.conf` on every add:
@@ -37,9 +37,9 @@ Browser ──HTTPS──> Cloudflare Tunnel / reverse proxy ──HTTP──> W
   - when no address is free, the add fails with "No free client address left in <subnet>" in the log: delete unused configurations, or move to a larger subnet by hand;
   - a client configuration has `Address = <ip>/32`: the server routes only that address to the client (`AllowedIPs = <ip>/32` in `wg0.conf`), and the client sends everything through the tunnel (`AllowedIPs = 0.0.0.0/0`), so it needs no route for the VPN subnet, which could also clash with a local network using the same range. Configurations created before keep their `/24`, which works the same way.
 - **The interface must be up** for changes: an add first reads its peers (`wg show`), and `wg set` fails if it isn't up; then the change fails and nothing is changed. Bring it up (`systemctl start wg-quick@wg0`) and repeat. The app never brings the interface up or down.
-- **Live status** (`WireGuardCli`): the configs list shows, for each configuration, the last handshake (relative, e.g. "3 min ago", or "never") and the transfer (received / sent by the server since the interface came up) of its peer, found by the public key derived from the stored configuration. It helps to see which configurations are in use. It is read with `wg show wg0 latest-handshakes` and `wg show wg0 transfer` (and `allowed-ips` for adds and the consistency check), never with `wg show wg0 dump`: the dump prints the interface's private key and every preshared key, while these print only public keys, addresses, times and counters. Their output is parsed at once (public key, allowed IPs, handshake time, byte counts; no endpoints) and never logged nor put into an error message (`ExecUtils.execQuietly`; the command line is logged at debug level only, the exit code at warn). When the interface can't be read (it is down, `wg` is missing, the output is unexpected), the configs are still listed, without these columns, under a "Live status unavailable" note; the reason is in the log.
+- **Live status** (`WireGuardCli`): the configs list shows, for each configuration, the last handshake (relative, e.g. "3 min ago", or "never") and the transfer (received / sent by the server since the interface came up) of its peer, found by the configuration's stored public key. The list also shows the public key, shortened (the whole key in the tooltip). It helps to see which configurations are in use. It is read with `wg show wg0 latest-handshakes` and `wg show wg0 transfer` (and `allowed-ips` for adds and the consistency check), never with `wg show wg0 dump`: the dump prints the interface's private key and every preshared key, while these print only public keys, addresses, times and counters. Their output is parsed at once (public key, allowed IPs, handshake time, byte counts; no endpoints) and never logged nor put into an error message (`ExecUtils.execQuietly`; the command line is logged at debug level only, the exit code at warn). When the interface can't be read (it is down, `wg` is missing, the output is unexpected), the configs are still listed, without these columns, under a "Live status unavailable" note; the reason is in the log.
 - **Consistency check** (`Reconciliation`), read-only: it reports, never fixes. It runs once at startup (logged as a warning listing every difference with names, public keys and addresses; one info line when everything agrees; a failure is logged and never stops the app) and on demand with "Check consistency" in the UI (`GET /api/reconcile`). It compares:
-  - the configurations in the DB, with the public key derived from each stored private key;
+  - the configurations in the DB, with their stored public keys;
   - every `[Peer]` of `wg0.conf` (its block name, `PublicKey` and `AllowedIPs`), inside `BEGIN_PEER` blocks or not;
   - the running interface (`wg show wg0 allowed-ips`).
 
@@ -49,18 +49,36 @@ Browser ──HTTPS──> Cloudflare Tunnel / reverse proxy ──HTTP──> W
   |------|---------|
   | Orphan peer | In `wg0.conf` and/or on the interface, but not in the DB |
   | Missing peer | In the DB, but not in `wg0.conf` and/or not on the interface |
-  | Key mismatch | The block named after a configuration has another `PublicKey` than the one derived from it |
+  | Key mismatch | The block named after a configuration has another `PublicKey` than the one stored for it |
   | Block name mismatch | A configuration's key is in a block of another name (or outside blocks): deleting the configuration revokes the peer but leaves that `[Peer]` in `wg0.conf` |
   | Allowed IPs mismatch | The same public key has other `AllowedIPs` in `wg0.conf` than on the interface (compared as the interface holds them: `10.7.0.5` is `10.7.0.5/32`) |
   | Duplicate | Several blocks with the same name, or several `[Peer]`s with the same `PublicKey` |
-  | Invalid peer | A `[Peer]` without a valid `PublicKey` |
+  | Invalid peer | A `[Peer]` without a valid `PublicKey`, or a configuration in the DB without a valid public key (e.g. none could be derived from its stored configuration when private keys were removed): it is matched by its block name only, and a delete removes only the peer of that block |
 
   When `wg0.conf` or the interface can't be read, the other sources are still compared and the report says which one is unavailable. Fix differences by hand (see Editing `wg0.conf`), or delete unused configurations.
 - **Keys**: client keys are generated in the JVM (`WireGuardKeys`): an X25519 key pair from the JDK and a 32 byte preshared key from `SecureRandom`, in the same base64 format as `wg genkey` / `wg pubkey` / `wg genpsk`. No process is started for them, so keys never show up in process arguments or command logs.
 - **Concurrency**: changes are serialized by a lock in `VpnConfigService` (read-modify-write of both the DB and `wg0.conf`).
 - **Failures**: a failure never restarts the interface or touches other peers.
   - Add: the peer is written to `wg0.conf`, then added to the interface. If `wg set` fails, the previous `wg0.conf` is put back (through the same atomic write) and the peer is removed from the interface in case it was added partly. When the configuration can't be saved in the DB, its peer is deleted again.
-  - Delete: the peer is removed from the interface, then from `wg0.conf`, then the configuration from the DB. If the interface can't be changed, nothing is. If `wg0.conf` can't be written, the peer already has no access but would get it back on a restart of the interface: the delete fails, the configuration stays listed, and deleting it again finishes the job. So a failed delete can't leave a forgotten peer with VPN access. If `wg0.conf` can't be used at all (unreadable, broken markers anywhere in it, or an invalid `PublicKey` in the peer's block), the peer is still removed from the interface by the key derived from its stored configuration, but `wg0.conf` is left as it is and the delete fails: the configuration stays listed; fix `wg0.conf` by hand (see the error in the log) and delete again to finish. Without a stored key, nothing is changed.
+  - Delete: the peer is removed from the interface, then from `wg0.conf`, then the configuration from the DB. If the interface can't be changed, nothing is. If `wg0.conf` can't be written, the peer already has no access but would get it back on a restart of the interface: the delete fails, the configuration stays listed, and deleting it again finishes the job. So a failed delete can't leave a forgotten peer with VPN access. If `wg0.conf` can't be used at all (unreadable, broken markers anywhere in it, or an invalid `PublicKey` in the peer's block), the peer is still removed from the interface by the configuration's stored public key, but `wg0.conf` is left as it is and the delete fails: the configuration stays listed; fix `wg0.conf` by hand (see the error in the log) and delete again to finish. Without a stored key, nothing is changed.
+
+### Private keys are not stored
+
+A client configuration holds the client's private key (and the preshared key): anyone with a copy of it can connect as that client. So it is shown once, when it is created (the QR code and the `.conf` download in the web UI, with a "shown only once" notice; the dialog closes only when that is confirmed, stays open when the session is lost, and the browser asks before leaving the page while it is open; the files written by the console client), and never stored. The DB keeps the name, the public key and the address, which is enough to list, check and delete the configuration. A leaked DB or backup made after the conversion can't be used to connect. The cost: a configuration can't be downloaded again; if a device lost it, delete the configuration and create a new one.
+
+- **Conversion at startup** (`StoredConfigMigration`): records written by the bot or by earlier versions hold the whole client configuration. On every start of the app, before the web server starts, each record that isn't converted yet gets its public key derived from its `PrivateKey`, its address read from its `Address`, and its `content` replaced by a placeholder without any key (both `PrivateKey` and `PresharedKey` go). The log has one line with the count and the names of the converted configurations (never keys).
+  - It is idempotent: a converted record is left as it is, so the following starts change nothing.
+  - Crash-safe: all records of a principal are saved with one RocksDB write, so after a crash each principal is either all old or all new; the next start finishes the job. A principal that can't be saved is logged as an error and converted again on the next start; in the meantime its records keep working (their public key is derived from the private key).
+  - A record whose public key can't be derived (no valid `PrivateKey`) isn't lost: it is kept with no public key, still without its secrets, logged as a warning, and reported by the consistency check as an invalid peer. Deleting it removes the peer of its block in `wg0.conf`.
+  - Failures never keep the app from starting.
+  - The console client doesn't convert (it runs with logging off, so the result would go unseen): the next start of the app does.
+- **RocksDB files**: overwritten values stay in RocksDB's files (write-ahead log, table files) until they are compacted. After the conversion, on every start, the app flushes and compacts the whole principal DB, so that none of its files still holds a removed private key (a failure is logged as a warning). The file system may still keep the freed disk blocks; wipe the disk if that matters.
+- **Backups still hold private keys**: `deploy.sh` archives the data directory to `$REMOTE_DIR/backups/data-<time>.tar.gz` before every deploy (the last 10 are kept), and the archives made before the first deploy of this version hold the stored private keys (the archive made by that deploy too, since it is taken before the new version starts). They are not deleted by the app (only rotated out by later deploys, which keep the last 10). To purge them once the new version has started and its log shows the conversion: `ssh <host> 'ls -l /opt/vpn-bot/backups/'`, then delete the archives made up to and including that deploy, e.g. `ssh <host> 'rm /opt/vpn-bot/backups/data-<time>.tar.gz'` (`shred -u` instead of `rm` where the file system allows overwriting in place). Copies of the DB or of those archives made elsewhere hold them too.
+- **Rollback** (`deploy.sh rollback` to the previous jar, which doesn't touch the DB, or going back to the Telegram bot): the converted records stay readable by older versions, which read `{name, content}` and ignore the other fields. `content` is then the placeholder: a configuration that can't be used to connect, holding only the address, the public key in a comment, and a note that the private key isn't stored. So older versions:
+  - still list every configuration with its address, and delete it by the keys in its `wg0.conf` block (they can't derive a public key from the placeholder: a peer missing from `wg0.conf` but still on the interface isn't removed by them);
+  - show or send the placeholder instead of a configuration when asked to view or download one (the previous web app's "View", the bot's "View device configuration"): it doesn't work as a configuration and says so. Nothing is regenerated or overwritten;
+  - write new configurations with their private keys again, and rewrite all records of a principal they change without the `publicKey` and `address` fields: the next start of this version converts them again, and finds the public key and address in the placeholder.
+  - The private keys removed by the conversion are gone: a rollback doesn't bring them back. Only a DB backup made before the conversion has them.
 
 ### Web API
 
@@ -68,9 +86,9 @@ Browser ──HTTPS──> Cloudflare Tunnel / reverse proxy ──HTTP──> W
 |--------|------|-------------|
 | `POST` | `/api/auth/login` | `{"username", "password"}` → `204` with the session cookie; `401` with `attemptsLeft`; `503` when locked |
 | `POST` | `/api/auth/logout` | Ends the session |
-| `GET` | `/api/configs` | `[{ownerId, owner, name, address, live, lastHandshake, rxBytes, txBytes}]` (no private keys). `live`: whether the interface has the peer, `null` when unknown; `lastHandshake`: seconds since the epoch, `0` for never, `null` when unknown or not live; `rxBytes`/`txBytes`: received/sent by the server, `null` likewise. Header `X-Live-Status: available` or `unavailable` (the interface can't be read: every live field is `null`) |
-| `POST` | `/api/configs` | `{"name"}` → `201` with `{..., confFileName, conf, pngBase64}`; `400` bad name, `409` duplicate |
-| `GET` | `/api/configs/{ownerId}/{name}` | The configuration with its QR code |
+| `GET` | `/api/configs` | `[{ownerId, owner, name, address, publicKey, live, lastHandshake, rxBytes, txBytes}]` (no private keys; `publicKey` is `null` when none is stored). `live`: whether the interface has the peer, `null` when unknown; `lastHandshake`: seconds since the epoch, `0` for never, `null` when unknown or not live; `rxBytes`/`txBytes`: received/sent by the server, `null` likewise. Header `X-Live-Status: available` or `unavailable` (the interface can't be read: every live field is `null`) |
+| `POST` | `/api/configs` | `{"name"}` → `201` with `{ownerId, owner, name, address, publicKey, confFileName, conf, pngBase64}`: the client configuration with its private key and its QR code, the only time they are sent; `400` bad name, `409` duplicate |
+| `GET` | `/api/configs/{ownerId}/{name}` | `410 Gone`: a configuration can't be shown again, its private key is not stored. If a device lost it, delete the configuration and create a new one |
 | `DELETE` | `/api/configs/{ownerId}/{name}` | Removes the peer and the configuration |
 | `GET` | `/api/reconcile` | The consistency check: `{vpnInterface, fileName, consistent, fileAvailable, liveAvailable, dbPeers, filePeers, livePeers, differences: [{kind, ownerId, owner, name, publicKey, message}]}` (`filePeers`/`livePeers` are `null` when unavailable; unknown fields are `null`). Read-only |
 | `GET` | `/` | The web page (`src/main/resources/web`) |
@@ -150,7 +168,7 @@ devops/deploy.sh            # deploy
 devops/deploy.sh status     # service state, failed login counter, last log lines
 devops/deploy.sh logs       # follow the newest logs/*.log
 devops/deploy.sh unlock     # after a lockout
-devops/deploy.sh rollback   # previous jar
+devops/deploy.sh rollback   # previous jar (see Rollback in Private keys are not stored)
 ```
 
 The deploy runs these steps:
@@ -162,7 +180,7 @@ The deploy runs these steps:
    - the existing RocksDB isn't at `DATABASE_PATH` (this protects against starting with an empty DB because of a wrong path; `ALLOW_NEW_DB=1` overrides it);
    - another process may hold the DB, e.g. the old bot started by hand (`STOP_STRAY=1` stops it; `OLD_SERVICE=<unit>` stops and disables a bot that runs as a systemd unit).
 3. Uploads the jar and checks its SHA-256. The Logback configuration is uploaded only if the server has none.
-4. Writes the systemd unit, then stops the service gracefully (SIGTERM; Spring closes RocksDB) and archives the data directory to `$REMOTE_DIR/backups/data-<time>.tar.gz` (the last 10 are kept).
+4. Writes the systemd unit, then stops the service gracefully (SIGTERM; Spring closes RocksDB) and archives the data directory to `$REMOTE_DIR/backups/data-<time>.tar.gz` (the last 10 are kept). Archives made before the private keys were removed from the DB still hold them: see Backups in [Private keys are not stored](#private-keys-are-not-stored).
 5. Swaps the jar, keeping the previous one as `wireguard-vpn.jar.prev`, and starts the service. It then waits until the page answers, and shows the journal and log tail if it doesn't.
 
 The service runs as root (it edits `/etc/wireguard`, where it also creates its temporary files and `wg0.conf.bak`, and runs `wg set` and `wg show`; it never runs `wg-quick`), like `vpn-bot.service`, with `WorkingDirectory=$REMOTE_DIR`, `Restart=on-failure` and `RestartPreventExitStatus=77`.
@@ -173,7 +191,7 @@ To go back to the bot: `systemctl disable --now wireguard-vpn && systemctl enabl
 
 ## Publishing the page
 
-The page carries WireGuard private keys, so it must only be served over HTTPS. Options:
+The page carries WireGuard private keys (when a configuration is created), so it must only be served over HTTPS. Options:
 
 1. **Cloudflare Tunnel + Cloudflare Access (recommended)**: `cloudflared` on the server opens an outbound tunnel. `vpn-admin.<your-domain>` → `http://127.0.0.1:8080`, with no inbound port and automatic TLS. Keep `WEB_HOST=127.0.0.1`. A free Cloudflare Access policy (e.g. email one-time code for your address) means strangers never reach the login, so they can't trigger the lockout.
 2. **Caddy or nginx with Let's Encrypt** on the server, proxying to `127.0.0.1:8080`. The DNS record can be proxied through Cloudflare (orange cloud, "Full (strict)" TLS); firewall the origin to Cloudflare's IP ranges.
@@ -184,7 +202,7 @@ The page carries WireGuard private keys, so it must only be served over HTTPS. O
 
 ## Console client
 
-`build/libs/wireguard-vpn-console.jar` creates a configuration without the web server, the same way the web UI does (owner `web`), and writes `<name>.conf` and `<name>.png` locally. RocksDB allows a single process, so stop the service first.
+`build/libs/wireguard-vpn-console.jar` creates a configuration without the web server, the same way the web UI does (owner `web`, only the name, public key and address are stored), and writes `<name>.conf` and `<name>.png` locally (mode `0600`): they are the only copy of the private key. When the `.conf` file can't be written, the configuration is deleted again, since it couldn't be shown again; when only the `.png` can't be, a warning is printed. RocksDB allows a single process, so stop the service first.
 
 ```bash
 java -Dinstance.conf=/opt/vpn-bot/config/vpn-bot.properties \
@@ -202,7 +220,7 @@ src/main/java/com/dskroba/vpn/
 ├── console/                # console client
 ├── principal/              # principal entity, repository, service (RocksDB JSON)
 ├── property/               # @ConfigurationProperties records
-├── service/                # VpnService (wg0.conf, wg set, wg show), VpnConfigService (configs), Reconciliation (consistency check)
+├── service/                # VpnService (wg0.conf, wg set, wg show), VpnConfigService (configs), Reconciliation (consistency check), StoredConfigMigration (stored private keys removal)
 ├── storage/                # RocksDB key-value storage
 ├── web/                    # WebServer, AuthService, FailedLoginCounter
 └── utils/                  # IP allocation, peer blocks, wg0.conf writes, QR codes, key generation, wg commands and output parsing, process execution

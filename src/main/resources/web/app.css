@@ -281,6 +281,11 @@ dialog form {
     text-align: center;
 }
 
+#view-dialog .once {
+    font-weight: 600;
+    margin: 8px 0 0;
+}
+
 #view-dialog .actions {
     justify-content: center;
     margin-top: 14px;

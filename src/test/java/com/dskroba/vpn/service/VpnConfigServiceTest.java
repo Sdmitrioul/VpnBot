@@ -4,6 +4,7 @@ import com.dskroba.vpn.principal.Principal;
 import com.dskroba.vpn.principal.PrincipalConverter;
 import com.dskroba.vpn.principal.TelegramId;
 import com.dskroba.vpn.service.VpnConfigService.ConfigException;
+import com.dskroba.vpn.testing.Fakes;
 import com.dskroba.vpn.testing.Fakes.FakeVpnService;
 import com.dskroba.vpn.testing.Fakes.InMemoryPrincipalService;
 import com.dskroba.vpn.type.UserVpnConfiguration;
@@ -18,6 +19,7 @@ import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -39,11 +41,33 @@ class VpnConfigServiceTest {
     void createsConfigUnderWebOwner() {
         VpnConfigService.ConfigDetails created = service.create("iphone");
 
+        String publicKey = vpn.publicKeys.get("0_iphone");
         assertEquals(List.of("0_iphone"), vpn.peers);
-        assertEquals(new VpnConfigService.ConfigSummary(0, "web", "iphone", "10.7.0.2"), created.summary());
+        assertEquals(new VpnConfigService.ConfigSummary(0, "web", "iphone", "10.7.0.2", publicKey),
+                created.summary());
+        assertEquals(Optional.of(publicKey), VpnUtils.clientPublicKey(new String(created.conf(), StandardCharsets.UTF_8)),
+                "the client configuration, with its private key, is returned");
         Principal web = principals.getPrincipal(0);
         assertEquals(TelegramId.WEB, web.key());
-        assertArrayEquals(created.conf(), web.context().vpnConfigurations().getFirst().content());
+        UserVpnConfiguration stored = web.context().vpnConfigurations().getFirst();
+        assertEquals("iphone", stored.name());
+        assertEquals(publicKey, stored.publicKey());
+        assertEquals("10.7.0.2", stored.address());
+    }
+
+    @Test
+    void createStoresNoPrivateOrPresharedKey() {
+        service.create("iphone");
+
+        String json = Fakes.storedText(principals.getPrincipal(0));
+        assertFalse(json.contains(vpn.privateKeys.get("0_iphone")), json);
+        assertFalse(json.contains(vpn.presharedKeys.get("0_iphone")), json);
+        String content = new String(principals.getPrincipal(0).context().vpnConfigurations().getFirst().content(),
+                StandardCharsets.UTF_8);
+        assertFalse(content.contains("PrivateKey"), content);
+        assertFalse(content.contains("PresharedKey"), content);
+        assertTrue(json.contains("\"publicKey\":\"" + vpn.publicKeys.get("0_iphone") + "\""), json);
+        assertTrue(json.contains("\"address\":\"10.7.0.2\""), json);
     }
 
     @Test
@@ -52,8 +76,9 @@ class VpnConfigServiceTest {
         service.create("iphone");
 
         assertEquals(List.of(
-                new VpnConfigService.ConfigSummary(42, "alice", "laptop", "10.7.0.9"),
-                new VpnConfigService.ConfigSummary(0, "web", "iphone", "10.7.0.2")), summaries());
+                new VpnConfigService.ConfigSummary(42, "alice", "laptop", "10.7.0.9", null),
+                new VpnConfigService.ConfigSummary(0, "web", "iphone", "10.7.0.2", vpn.publicKeys.get("0_iphone"))),
+                summaries());
     }
 
     @Test
@@ -65,7 +90,7 @@ class VpnConfigServiceTest {
                 """;
         principals.savePrincipal(new PrincipalConverter().parse(stored));
 
-        assertEquals(List.of(new VpnConfigService.ConfigSummary(42, "alice", "laptop", "10.7.0.5")), summaries());
+        assertEquals(List.of(new VpnConfigService.ConfigSummary(42, "alice", "laptop", "10.7.0.5", null)), summaries());
     }
 
     @Test
@@ -95,10 +120,16 @@ class VpnConfigServiceTest {
         RuntimeException failure = new RuntimeException("disk is full");
         principals.failOnSave = failure;
 
-        assertSame(failure, assertThrows(RuntimeException.class, () -> service.create("iphone")));
+        try (LogCapture logs = new LogCapture()) {
+            assertSame(failure, assertThrows(RuntimeException.class, () -> service.create("iphone")));
+
+            assertFalse(logs.text().contains(vpn.privateKeys.get("0_iphone")), logs.text());
+            assertFalse(logs.text().contains(vpn.presharedKeys.get("0_iphone")), logs.text());
+        }
         assertEquals(List.of(), vpn.peers);
         assertEquals(List.of("0_iphone"), vpn.deleted);
-        assertEquals(List.of(Set.of(vpn.publicKeys.get("0_iphone"))), vpn.deletedKeys);
+        assertEquals(List.of(Set.of(vpn.publicKeys.get("0_iphone"))), vpn.deletedKeys,
+                "the stored public key of the unsaved config");
     }
 
     @Test
@@ -128,27 +159,36 @@ class VpnConfigServiceTest {
     }
 
     @Test
+    void deleteUsesTheStoredPublicKey() {
+        String publicKey = WireGuardKeys.generate().publicKey();
+        principals.savePrincipal(Principal.builder(new TelegramId(42L, "alice", 42L))
+                .addVpnConfiguration(StoredConfigMigration.stored("laptop", publicKey, "10.7.0.9"))
+                .build());
+
+        service.delete(42, "laptop");
+
+        assertEquals(List.of("42_laptop"), vpn.deleted);
+        assertEquals(List.of(Set.of(publicKey)), vpn.deletedKeys);
+    }
+
+    @Test
     void peerPublicKeyOfStoredConfigs() {
         VpnKeys keys = WireGuardKeys.generate();
         byte[] conf = "[Interface]\nPrivateKey = %s\nAddress = 10.7.0.2/24\n".formatted(keys.privateKey())
                 .getBytes(StandardCharsets.UTF_8);
+        String other = WireGuardKeys.generate().publicKey();
 
-        assertEquals(Set.of(keys.publicKey()), VpnConfigService.peerPublicKeys(new UserVpnConfiguration("a", conf)));
-        assertEquals(Set.of(), VpnConfigService.peerPublicKeys(new UserVpnConfiguration("a", null)));
-        assertEquals(Set.of(), VpnConfigService.peerPublicKeys(new UserVpnConfiguration("a",
+        assertEquals(Set.of(other), VpnConfigService.peerPublicKeys(StoredConfigMigration.stored("a", other, null)));
+        assertEquals(Set.of(other), VpnConfigService.peerPublicKeys(new UserVpnConfiguration("a", conf, other, null)),
+                "the stored key comes first");
+        assertEquals(Set.of(keys.publicKey()), VpnConfigService.peerPublicKeys(UserVpnConfiguration.legacy("a", conf)),
+                "derived from the private key of a record not converted yet");
+        assertEquals(Set.of(keys.publicKey()), VpnConfigService.peerPublicKeys(
+                new UserVpnConfiguration("a", conf, "not a key", null)), "an invalid stored key is ignored");
+        assertEquals(Set.of(), VpnConfigService.peerPublicKeys(StoredConfigMigration.stored("a", null, "10.7.0.2")));
+        assertEquals(Set.of(), VpnConfigService.peerPublicKeys(UserVpnConfiguration.legacy("a", null)));
+        assertEquals(Set.of(), VpnConfigService.peerPublicKeys(UserVpnConfiguration.legacy("a",
                 "[Interface]\nAddress = 10.7.0.2/24\n".getBytes(StandardCharsets.UTF_8))));
-    }
-
-    @Test
-    void getsConfigWithQrCode() {
-        principals.savePrincipal(telegramPrincipal(42L, "alice", "laptop", "10.7.0.9"));
-
-        VpnConfigService.ConfigDetails details = service.get(42, "laptop");
-
-        assertEquals("10.7.0.9", details.summary().address());
-        assertTrue(details.png().length > 100, "QR PNG is generated from the stored conf");
-        assertReason(ConfigException.Reason.NOT_FOUND, () -> service.get(42, "phone"));
-        assertReason(ConfigException.Reason.NOT_FOUND, () -> service.get(7, "laptop"));
     }
 
     @Test
@@ -161,12 +201,6 @@ class VpnConfigServiceTest {
         assertEquals(List.of("42_laptop"), vpn.deleted);
         assertEquals(List.of("iphone"), summaries().stream().map(VpnConfigService.ConfigSummary::name).toList());
         assertReason(ConfigException.Reason.NOT_FOUND, () -> service.delete(42, "laptop"));
-    }
-
-    @Test
-    void addressIsNullWhenMissing() {
-        assertNull(VpnConfigService.address("[Interface]\nPrivateKey = x\n".getBytes(StandardCharsets.UTF_8)));
-        assertNull(VpnConfigService.address(null));
     }
 
     @Test
@@ -219,6 +253,26 @@ class VpnConfigServiceTest {
         assertEquals("laptop", report.differences().get(0).name());
         assertEquals("phone", report.differences().get(1).name());
         assertNull(report.differences().get(1).ownerId(), "a legacy block has no owner");
+    }
+
+    @Test
+    void reconcilesAndListsByTheStoredPublicKey() {
+        String publicKey = WireGuardKeys.generate().publicKey();
+        principals.savePrincipal(Principal.builder(new TelegramId(42L, "alice", 42L))
+                .addVpnConfiguration(StoredConfigMigration.stored("laptop", publicKey, "10.7.0.9"))
+                .build());
+        // its key is in a block of another name: found by the stored key, not by the name
+        vpn.serverPeers.add(new VpnUtils.ServerPeer("laptop", publicKey, List.of("10.7.0.9/32")));
+        vpn.liveAllowedIps.put(publicKey, List.of("10.7.0.9/32"));
+        vpn.liveActivity.put(publicKey, new WireGuardCli.PeerActivity(1766400000L, 1, 2));
+
+        Reconciliation.Report report = service.reconcile();
+
+        assertEquals(List.of(Reconciliation.Kind.NAME_MISMATCH),
+                report.differences().stream().map(Reconciliation.Difference::kind).toList());
+        assertEquals(publicKey, report.differences().getFirst().publicKey());
+        assertEquals(new VpnConfigService.Activity(true, 1766400000L, 1L, 2L),
+                service.list().configs().getFirst().activity());
     }
 
     @Test
@@ -280,7 +334,7 @@ class VpnConfigServiceTest {
     private static Principal telegramPrincipal(long id, String handle, String configName, String address) {
         byte[] conf = "[Interface]\nPrivateKey = k\nAddress = %s/24\n".formatted(address).getBytes(StandardCharsets.UTF_8);
         return Principal.builder(new TelegramId(id, handle, id))
-                .addVpnConfiguration(new UserVpnConfiguration(configName, conf))
+                .addVpnConfiguration(UserVpnConfiguration.legacy(configName, conf))
                 .build();
     }
 

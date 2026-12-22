@@ -20,6 +20,7 @@ import org.springframework.core.env.PropertySource;
 
 import java.io.IOException;
 import java.io.PrintStream;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -34,10 +35,12 @@ import static com.dskroba.vpn.type.ContentType.PNG;
 /**
  * Console client that adds a WireGuard device configuration the same way the web UI does ({@link VpnConfigService}):
  * <ol>
- *     <li>appends a peer block to the server configuration file and reloads the interface;</li>
- *     <li>stores the configuration in the principal DB, so it is listed in the web UI;</li>
- *     <li>writes the client {@code .conf} and QR {@code .png} files locally.</li>
+ *     <li>appends a peer block to the server configuration file and adds the peer to the running interface;</li>
+ *     <li>stores the configuration's name, public key and address in the principal DB, so it is listed in the web
+ *     UI (never its private key);</li>
+ *     <li>writes the client {@code .conf} and QR {@code .png} files locally: the only copy of the private key.</li>
  * </ol>
+ * When the {@code .conf} file can't be written, the configuration is deleted again: it couldn't be used without it.
  * The web server is not started. RocksDB lets a single process open the database, so the application must be
  * stopped while this client runs.
  * <p>
@@ -173,13 +176,40 @@ public final class VpnConsoleClient {
         String name = arguments.configurationName();
         out.printf("Adding device '%s'...%n", name);
         VpnConfigService.ConfigDetails configuration = configService.create(name);
-        out.println("Server configuration updated, configuration saved to DB.");
+        out.println("Server configuration updated, configuration saved to DB (without its private key).");
 
-        writeFile(arguments.confFile(), configuration.conf());
-        writeFile(arguments.pngFile(), configuration.png());
+        try {
+            writeFile(arguments.confFile(), configuration.conf());
+        } catch (ConsoleException e) {
+            throw deleteUnsavedConfiguration(configuration, e);
+        }
         out.println("Client configuration: " + arguments.confFile().toAbsolutePath());
-        out.println("QR code:              " + arguments.pngFile().toAbsolutePath());
+        try {
+            writeFile(arguments.pngFile(), configuration.png());
+            out.println("QR code:              " + arguments.pngFile().toAbsolutePath());
+        } catch (ConsoleException e) {
+            // the .conf is written: the configuration can be used
+            err.println("Warning: " + e.getMessage() + ". Use the .conf file instead of the QR code.");
+        }
+        out.println("These files are the only copy of the private key: it is not stored and can't be shown again.");
         out.println("Treat this configuration as password.");
+    }
+
+    /**
+     * The private key is not stored: without its files, the configuration can't be used, so it is deleted.
+     */
+    private ConsoleException deleteUnsavedConfiguration(VpnConfigService.ConfigDetails configuration,
+                                                        ConsoleException writeFailure) {
+        VpnConfigService.ConfigSummary summary = configuration.summary();
+        try {
+            configService.delete(summary.ownerId(), summary.name());
+        } catch (RuntimeException e) {
+            return new ConsoleException(("%s. The configuration can't be shown again (its private key is not "
+                    + "stored) and couldn't be deleted either (%s): delete '%s' in the web UI and create it again.")
+                    .formatted(writeFailure.getMessage(), e.getMessage(), summary.name()));
+        }
+        return new ConsoleException(("%s. The configuration is deleted again, since it can't be shown again (its "
+                + "private key is not stored): create it again.").formatted(writeFailure.getMessage()));
     }
 
     private static void writeFile(Path file, byte[] content) {
@@ -190,9 +220,22 @@ public final class VpnConsoleClient {
             } catch (UnsupportedOperationException ignored) {
                 // Non-POSIX file system
             }
+        } catch (FileAlreadyExistsException e) {
+            throw new ConsoleException("Unable to write %s: it already exists".formatted(file));
         } catch (IOException e) {
-            throw new ConsoleException("Unable to write %s: %s. Configuration is saved, it can be downloaded from the web UI."
-                    .formatted(file, e.getMessage()));
+            deletePartialFile(file);
+            throw new ConsoleException("Unable to write %s: %s".formatted(file, e.getMessage()));
+        }
+    }
+
+    /**
+     * A file this client created with part of the private key in it, when it couldn't be written to the end.
+     */
+    private static void deletePartialFile(Path file) {
+        try {
+            Files.deleteIfExists(file);
+        } catch (IOException ignored) {
+            // reported with the write failure: the file is named there
         }
     }
 

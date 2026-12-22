@@ -10,8 +10,13 @@ class ApiError extends Error {
     }
 }
 
-/** Config currently shown in the view dialog: {name, confFileName, conf, ...} */
+/**
+ * The config just created, shown in the created dialog: {name, confFileName, conf, pngBase64, ...}. The only copy of
+ * its private key: the server doesn't store it.
+ */
 let shown = null;
+/** Set when closing the created dialog was confirmed: any other close of it is undone. */
+let createdCloseConfirmed = false;
 
 async function api(method, path, body) {
     return (await request(method, path, body)).data;
@@ -66,8 +71,16 @@ function showApp() {
     $('app-view').hidden = false;
 }
 
+/**
+ * Closes the open dialogs, but not the created config's: it can't be shown again, so it stays until its close is
+ * confirmed, even when the session is lost (the login form is there once it is closed).
+ */
 function closeDialogs() {
-    document.querySelectorAll('dialog[open]').forEach((dialog) => dialog.close());
+    document.querySelectorAll('dialog[open]').forEach((dialog) => {
+        if (dialog.id !== 'view-dialog' || !shown) {
+            dialog.close();
+        }
+    });
 }
 
 async function withBusy(button, action) {
@@ -106,19 +119,28 @@ function configRow(config) {
         cell(config.name, 'name'),
         cell(config.owner || String(config.ownerId)),
         cell(config.address || '—', 'mono'),
+        publicKeyCell(config),
         handshakeCell(config),
         transferCell(config),
     );
 
-    const view = button('View', 'small', () => withBusy(view, () => viewConfig(config)));
+    // no "View": private keys are not stored, a config is shown only once, when it is created
     const remove = button('Delete', 'small danger', () => withBusy(remove, () => deleteConfig(config)));
     const actions = document.createElement('div');
     actions.className = 'actions';
-    actions.append(view, remove);
+    actions.append(remove);
     const actionsCell = cell('', 'row-actions');
     actionsCell.append(actions);
     row.append(actionsCell);
     return row;
+}
+
+/** The public key, shortened; the whole key in the tooltip */
+function publicKeyCell(config) {
+    if (!config.publicKey) {
+        return cell('unknown', 'mono muted', 'No public key is stored for this config: see "Check consistency"');
+    }
+    return cell(`${config.publicKey.slice(0, 8)}…`, 'mono', config.publicKey);
 }
 
 function handshakeCell(config) {
@@ -273,22 +295,38 @@ function differenceItem(difference) {
     return item;
 }
 
-// ---- View / download ----
+// ---- Created config: shown once ----
 
-async function viewConfig(config) {
-    try {
-        showConfig(await api('GET', configPath(config)));
-    } catch (error) {
-        reportError(error);
-    }
-}
-
-function showConfig(config) {
+function showCreated(config) {
     shown = config;
+    createdCloseConfirmed = false;
     $('view-title').textContent = config.name;
     $('view-subtitle').textContent = [config.owner, config.address].filter(Boolean).join(' · ');
     $('view-qr').src = `data:image/png;base64,${config.pngBase64}`;
     $('view-dialog').showModal();
+}
+
+/** The config can't be shown again once the dialog is closed: closes it only when the user confirms. */
+function closeCreatedIfConfirmed() {
+    if (confirm('Close? This config can\'t be shown again: make sure you downloaded the .conf file or scanned '
+        + 'the QR code.\n\nIf it is lost, delete the config and create a new one.')) {
+        createdCloseConfirmed = true;
+        $('view-dialog').close();
+    }
+}
+
+/**
+ * A close that wasn't confirmed (e.g. a second Escape, which browsers may not let a page cancel) shows the dialog
+ * again; a confirmed one forgets the config: the private key isn't kept on the page.
+ */
+function onCreatedClosed() {
+    if (shown && !createdCloseConfirmed) {
+        $('view-dialog').showModal();
+        return;
+    }
+    createdCloseConfirmed = false;
+    shown = null;
+    $('view-qr').removeAttribute('src');
 }
 
 function downloadShown() {
@@ -339,13 +377,19 @@ async function submitCreate(event) {
         try {
             const created = await api('POST', '/api/configs', {name: form.elements.name.value.trim()});
             $('create-dialog').close();
-            await loadConfigs();
-            showConfig(created);
-            await refreshConsistencyIfShown();
+            // first: the config is shown only once, a failed refresh must not hide it
+            showCreated(created);
         } catch (error) {
             if (error.status !== 401) {
                 $('create-error').textContent = lockedMessage(error) || error.message;
             }
+            return;
+        }
+        try {
+            await loadConfigs();
+            await refreshConsistencyIfShown();
+        } catch (error) {
+            reportError(error);
         }
     });
 }
@@ -402,13 +446,21 @@ document.addEventListener('DOMContentLoaded', () => {
         $('consistency').hidden = true;
     });
     $('download').addEventListener('click', downloadShown);
+    $('close-created').addEventListener('click', closeCreatedIfConfirmed);
+    // Escape: closed only when confirmed (a close that can't be prevented is undone in onCreatedClosed)
+    $('view-dialog').addEventListener('cancel', (event) => {
+        event.preventDefault();
+        closeCreatedIfConfirmed();
+    });
+    window.addEventListener('beforeunload', (event) => {
+        if (shown) {
+            event.preventDefault();
+            event.returnValue = '';
+        }
+    });
     document.querySelectorAll('[data-close]').forEach((element) =>
         element.addEventListener('click', () => element.closest('dialog').close()));
-    // Don't keep the private key on the page after the dialog is closed
-    $('view-dialog').addEventListener('close', () => {
-        shown = null;
-        $('view-qr').removeAttribute('src');
-    });
+    $('view-dialog').addEventListener('close', onCreatedClosed);
 
     loadConfigs().catch((error) => {
         if (error.status === 401) {

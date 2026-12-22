@@ -11,7 +11,6 @@ import com.dskroba.vpn.utils.WireGuardCli;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.Comparator;
 import java.util.List;
@@ -21,8 +20,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 import static com.dskroba.vpn.utils.VpnPrincipalConfigurationEncoder.configurationName;
 
@@ -35,7 +32,6 @@ public class VpnConfigService {
     public static final int MAX_NAME_LENGTH = 32;
 
     private static final Logger log = LogManager.getLogger(VpnConfigService.class);
-    private static final Pattern ADDRESS_PATTERN = Pattern.compile("(?m)^\\s*Address\\s*=\\s*([^\\s/,]+)");
 
     /**
      * Serializes changes: each one is a read-modify-write of both the principal and the server configuration file.
@@ -82,11 +78,11 @@ public class VpnConfigService {
         if (live == null) {
             return null;
         }
-        Optional<String> publicKey = derivedPublicKey(configuration);
-        if (publicKey.isEmpty()) {
+        String publicKey = StoredConfigMigration.publicOnly(configuration).publicKey();
+        if (publicKey == null) {
             return null;
         }
-        WireGuardCli.PeerActivity peer = live.get(publicKey.get());
+        WireGuardCli.PeerActivity peer = live.get(publicKey);
         return peer == null ? Activity.NOT_LIVE
                 : new Activity(true, peer.latestHandshake(), peer.rxBytes(), peer.txBytes());
     }
@@ -101,10 +97,11 @@ public class VpnConfigService {
         try {
             List<Reconciliation.DbPeer> db = principalService.getAllPrincipals().stream()
                     .flatMap(principal -> configurations(principal).stream()
+                            .map(StoredConfigMigration::publicOnly)
                             .map(configuration -> new Reconciliation.DbPeer(principal.id(),
                                     principal.key().telegramHandle(), configuration.name(),
                                     configurationName(principal.key(), configuration.name()),
-                                    derivedPublicKey(configuration).orElse(null), address(configuration.content()))))
+                                    configuration.publicKey(), configuration.address())))
                     .toList();
             List<VpnUtils.ServerPeer> file;
             try {
@@ -168,18 +165,31 @@ public class VpnConfigService {
         }
     }
 
-    public ConfigDetails get(long ownerId, String name) {
-        Principal principal = principalService.getPrincipal(ownerId);
-        UserVpnConfiguration configuration = Optional.ofNullable(principal)
-                .flatMap(owner -> find(owner, name))
-                .orElseThrow(() -> new ConfigException(ConfigException.Reason.NOT_FOUND,
-                        "Config '%s' is not found".formatted(name)));
-        String conf = new String(configuration.content(), StandardCharsets.UTF_8);
-        return new ConfigDetails(summary(principal, configuration), configuration.content(), VpnUtils.generateQrPng(conf));
+    /**
+     * Converts the stored configurations that still hold their private keys to name, public key and address
+     * ({@link StoredConfigMigration}). Serialized with the other changes. Never throws, so that it can't keep the app
+     * from starting: a failure is logged, the configurations keep working as they are, and it is tried again on the
+     * next start.
+     *
+     * @return what was converted; not {@link StoredConfigMigration.Result#completed()} when the DB couldn't be read
+     */
+    public StoredConfigMigration.Result stripStoredPrivateKeys() {
+        updateLock.lock();
+        try {
+            return StoredConfigMigration.run(principalService);
+        } catch (RuntimeException e) {
+            log.error("Unable to convert the stored configs, they keep their private keys until the next start: {}",
+                    e.toString());
+            return StoredConfigMigration.Result.FAILED;
+        } finally {
+            updateLock.unlock();
+        }
     }
 
     /**
-     * Adds a peer to the server configuration and stores the client configuration under {@link TelegramId#WEB}.
+     * Adds a peer to the server configuration and stores the configuration's name, public key and address under
+     * {@link TelegramId#WEB}. The client configuration, with its private key, is only returned: it is never stored,
+     * so it can't be shown again.
      */
     public ConfigDetails create(String name) {
         validateName(name);
@@ -193,7 +203,8 @@ public class VpnConfigService {
             }
             String peerName = configurationName(owner.key(), name);
             VpnService.UserConfiguration created = vpnService.createUserConfiguration(peerName);
-            UserVpnConfiguration configuration = new UserVpnConfiguration(name, created.file());
+            UserVpnConfiguration configuration = StoredConfigMigration.stored(name, created.publicKey(),
+                    created.address());
             try {
                 principalService.savePrincipal(owner.toBuilder().addVpnConfiguration(configuration).build());
             } catch (RuntimeException e) {
@@ -237,38 +248,20 @@ public class VpnConfigService {
 
     /**
      * The public key of a stored configuration's peer, so that the peer is removed from the interface even when its
-     * block is missing from the server configuration file. The only place that knows where it comes from: now
-     * derived from the stored private key.
+     * block is missing from the server configuration file. The only place that knows where it comes from: the stored
+     * public key ({@link StoredConfigMigration#publicOnly}; derived from the stored private key for a record that
+     * wasn't converted yet).
      *
      * @return empty when it can't be told: the peer is then removed by the keys in the server configuration file only
      */
     static Set<String> peerPublicKeys(UserVpnConfiguration configuration) {
-        try {
-            Optional<String> publicKey = VpnUtils.clientPublicKey(configuration.content() == null ? null
-                    : new String(configuration.content(), StandardCharsets.UTF_8));
-            if (publicKey.isEmpty()) {
-                log.warn("Config '{}' has no valid PrivateKey, its peer is found in the server configuration only",
-                        configuration.name());
-            }
-            return publicKey.map(Set::of).orElse(Set.of());
-        } catch (RuntimeException e) {
-            // no cause logged: it is about the private key
-            log.warn("Unable to derive the public key of config '{}', its peer is found in the server configuration "
-                    + "only: {}", configuration.name(), e.getClass().getSimpleName());
+        String publicKey = StoredConfigMigration.publicOnly(configuration).publicKey();
+        if (publicKey == null) {
+            log.warn("Config '{}' has no valid stored public key, its peer is found in the server configuration only",
+                    configuration.name());
             return Set.of();
         }
-    }
-
-    /**
-     * The public key derived from the stored private key, without logging: for listings.
-     */
-    private static Optional<String> derivedPublicKey(UserVpnConfiguration configuration) {
-        try {
-            return VpnUtils.clientPublicKey(configuration.content() == null ? null
-                    : new String(configuration.content(), StandardCharsets.UTF_8));
-        } catch (RuntimeException e) {
-            return Optional.empty();
-        }
+        return Set.of(publicKey);
     }
 
     private static void validateName(String name) {
@@ -298,22 +291,16 @@ public class VpnConfigService {
     }
 
     private static ConfigSummary summary(Principal principal, UserVpnConfiguration configuration) {
-        return new ConfigSummary(principal.id(), principal.key().telegramHandle(), configuration.name(),
-                address(configuration.content()));
+        UserVpnConfiguration publicOnly = StoredConfigMigration.publicOnly(configuration);
+        return new ConfigSummary(principal.id(), principal.key().telegramHandle(), publicOnly.name(),
+                publicOnly.address(), publicOnly.publicKey());
     }
 
     /**
-     * @return the client address from the {@code [Interface]} section, {@code null} when it can't be found
+     * @param address   the client's address, {@code null} when unknown
+     * @param publicKey the client's public key, {@code null} when unknown
      */
-    static String address(byte[] conf) {
-        if (conf == null) {
-            return null;
-        }
-        Matcher matcher = ADDRESS_PATTERN.matcher(new String(conf, StandardCharsets.UTF_8));
-        return matcher.find() ? matcher.group(1) : null;
-    }
-
-    public record ConfigSummary(long ownerId, String owner, String name, String address) {
+    public record ConfigSummary(long ownerId, String owner, String name, String address, String publicKey) {
     }
 
     /**
@@ -337,6 +324,9 @@ public class VpnConfigService {
         public static final Activity NOT_LIVE = new Activity(false, null, null, null);
     }
 
+    /**
+     * A configuration just created: the only time its client configuration, with the private key, is available.
+     */
     public record ConfigDetails(ConfigSummary summary, byte[] conf, byte[] png) {
     }
 

@@ -127,9 +127,9 @@ class WebServerTest {
     }
 
     @Test
-    void createListViewDelete() throws Exception {
+    void createListDelete() throws Exception {
         principals.savePrincipal(Principal.builder(new TelegramId(42L, "alice", 42L))
-                .addVpnConfiguration(new UserVpnConfiguration("laptop",
+                .addVpnConfiguration(UserVpnConfiguration.legacy("laptop",
                         "[Interface]\nAddress = 10.7.0.9/24\n".getBytes(StandardCharsets.UTF_8)))
                 .build());
         String session = login();
@@ -140,6 +140,7 @@ class WebServerTest {
         assertEquals("iphone", config.get("name").getAsString());
         assertEquals(0, config.get("ownerId").getAsLong());
         assertEquals("iphone.conf", config.get("confFileName").getAsString());
+        assertEquals(vpn.publicKeys.get("0_iphone"), config.get("publicKey").getAsString());
         assertEquals(Optional.of(vpn.publicKeys.get("0_iphone")), VpnUtils.clientPublicKey(config.get("conf").getAsString()));
         assertArrayEquals(Fakes.PNG, Base64.getDecoder().decode(config.get("pngBase64").getAsString()));
 
@@ -149,10 +150,18 @@ class WebServerTest {
         assertEquals("10.7.0.9", list.get(0).getAsJsonObject().get("address").getAsString());
         assertEquals("web", list.get(1).getAsJsonObject().get("owner").getAsString());
         assertFalse(list.get(1).getAsJsonObject().has("conf"), "the list has no private keys");
+        assertEquals(vpn.publicKeys.get("0_iphone"), list.get(1).getAsJsonObject().get("publicKey").getAsString());
+        assertTrue(list.get(0).getAsJsonObject().get("publicKey").isJsonNull(), "no key stored for the laptop");
+        assertFalse(list.toString().contains(vpn.privateKeys.get("0_iphone")), list.toString());
 
-        HttpResponse<String> view = send(get("/api/configs/42/laptop").header("Cookie", session));
-        assertEquals(200, view.statusCode());
-        assertNotNull(gson.fromJson(view.body(), JsonObject.class).get("pngBase64"));
+        // shown only once: a config can't be fetched again, whether it exists or not
+        for (String path : List.of("/api/configs/0/iphone", "/api/configs/42/laptop", "/api/configs/7/nothing")) {
+            HttpResponse<String> view = send(get(path).header("Cookie", session));
+            assertEquals(410, view.statusCode(), path);
+            assertTrue(gson.fromJson(view.body(), JsonObject.class).get("error").getAsString()
+                    .contains("shown only once"), view.body());
+            assertFalse(view.body().contains("pngBase64"), view.body());
+        }
 
         assertEquals(409, send(post("/api/configs", "{\"name\":\"iphone\"}", session)).statusCode());
         assertEquals(400, send(post("/api/configs", "{\"name\":\"no spaces\"}", session)).statusCode());
@@ -170,8 +179,9 @@ class WebServerTest {
         String session = login();
         send(post("/api/configs", "{\"name\":\"телефон\"}", session));
 
-        assertEquals(200, send(get("/api/configs/0/%D1%82%D0%B5%D0%BB%D0%B5%D1%84%D0%BE%D0%BD")
-                .header("Cookie", session)).statusCode());
+        assertEquals(204, send(delete("/api/configs/0/%D1%82%D0%B5%D0%BB%D0%B5%D1%84%D0%BE%D0%BD", session))
+                .statusCode());
+        assertEquals(List.of("0_телефон"), vpn.deleted);
     }
 
     @Test
@@ -232,14 +242,17 @@ class WebServerTest {
         assertEquals("no-store", response.headers().firstValue("Cache-Control").orElseThrow());
         JsonArray list = gson.fromJson(response.body(), JsonArray.class);
         assertEquals(gson.fromJson("""
-                {"ownerId": 0, "owner": "web", "name": "iphone", "address": "10.7.0.2", "live": true,
-                 "lastHandshake": 1766400000, "rxBytes": 1024, "txBytes": 2048}""", JsonObject.class), list.get(0));
+                {"ownerId": 0, "owner": "web", "name": "iphone", "address": "10.7.0.2", "publicKey": "%s", "live": true,
+                 "lastHandshake": 1766400000, "rxBytes": 1024, "txBytes": 2048}""".formatted(vpn.publicKeys.get("0_iphone")),
+                JsonObject.class), list.get(0));
         assertEquals(gson.fromJson("""
-                {"ownerId": 0, "owner": "web", "name": "laptop", "address": "10.7.0.3", "live": true,
-                 "lastHandshake": 0, "rxBytes": 0, "txBytes": 0}""", JsonObject.class), list.get(1), "never");
+                {"ownerId": 0, "owner": "web", "name": "laptop", "address": "10.7.0.3", "publicKey": "%s", "live": true,
+                 "lastHandshake": 0, "rxBytes": 0, "txBytes": 0}""".formatted(vpn.publicKeys.get("0_laptop")),
+                JsonObject.class), list.get(1), "never");
         assertEquals(gson.fromJson("""
-                {"ownerId": 0, "owner": "web", "name": "tablet", "address": "10.7.0.4", "live": false,
-                 "lastHandshake": null, "rxBytes": null, "txBytes": null}""", JsonObject.class), list.get(2));
+                {"ownerId": 0, "owner": "web", "name": "tablet", "address": "10.7.0.4", "publicKey": "%s", "live": false,
+                 "lastHandshake": null, "rxBytes": null, "txBytes": null}""".formatted(vpn.publicKeys.get("0_tablet")),
+                JsonObject.class), list.get(2));
     }
 
     @Test
@@ -285,7 +298,7 @@ class WebServerTest {
 
     /**
      * End to end, with the real {@link VpnService}: the server's private key and the preshared keys in wg0.conf, and
-     * the stored client private keys, are in no response and no log line; and no {@code wg} command that prints
+     * the client's private key, are in no response but the one that creates it, in no log line and not in the DB; and no {@code wg} command that prints
      * secrets is run.
      */
     @Test
@@ -347,7 +360,10 @@ class WebServerTest {
                     .get("publicKey").getAsString());
             String logged = logs.text();
             assertTrue(logged.contains("ORPHAN_PEER"), logged);
+            String stored = Fakes.storedText(principals.getPrincipal(0));
+            assertTrue(stored.contains(iphone), "the public key is stored");
             for (String secret : secrets) {
+                assertFalse(stored.contains(secret), "stored");
                 assertFalse(list.body().contains(secret), "list");
                 assertFalse(report.body().contains(secret), "reconcile");
                 assertFalse(logged.contains(secret), "logs");

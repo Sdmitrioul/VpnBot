@@ -24,9 +24,9 @@ import java.util.regex.Pattern;
  * Compares the configurations stored in the DB, the peers of the server configuration file and the peers of the
  * running interface, and reports the differences. Read-only: nothing is fixed.
  * <p>
- * A stored configuration is matched to the file's {@code [Peer]} sections by its public key (derived from its stored
- * private key), or, when no section has it, by its block name {@code <ownerId>_<name>}. It is matched to the running
- * interface by its public key, or by the keys of the sections it was matched to. Blocks named otherwise (e.g. legacy
+ * A stored configuration is matched to the file's {@code [Peer]} sections by its stored public key, or, when no
+ * section has it, by its block name {@code <ownerId>_<name>}. It is matched to the running interface by its public
+ * key, or by the keys of the sections it was matched to. Blocks named otherwise (e.g. legacy
  * blocks without the owner prefix, or {@code [Peer]} sections outside {@code BEGIN_PEER} blocks) are never matched by
  * name: the app would never change them, since it changes the blocks named {@code <ownerId>_<name>} only.
  */
@@ -60,7 +60,7 @@ public final class Reconciliation {
          */
         DUPLICATE,
         /**
-         * A section of the file without a valid public key.
+         * A section of the file without a valid public key, or a stored configuration without a public key.
          */
         INVALID_PEER
     }
@@ -69,7 +69,7 @@ public final class Reconciliation {
      * A stored configuration.
      *
      * @param peerName  its block name, {@code <ownerId>_<name>}
-     * @param publicKey derived from its stored private key, {@code null} when it can't be
+     * @param publicKey its stored public key, {@code null} when there is none
      */
     public record DbPeer(long ownerId, String owner, String name, String peerName, String publicKey,
                          String address) {
@@ -139,8 +139,12 @@ public final class Reconciliation {
             }
             if (!missingFrom.isEmpty()) {
                 differences.add(difference(Kind.MISSING_PEER, record, "In the DB but not " + String.join(" and not ",
-                        missingFrom) + (keys.isEmpty() ? " (its public key is unknown: the stored config has no "
-                        + "valid PrivateKey)" : "")));
+                        missingFrom) + (keys.isEmpty() ? " (its public key is unknown: the DB has none for it)" : "")));
+            }
+            if (record.publicKey() == null) {
+                differences.add(difference(Kind.INVALID_PEER, record, ("The DB has no valid public key for it: it is "
+                        + "matched to %s by block %s only, and deleting it removes only the peer of that block")
+                        .formatted(fileName, record.peerName())));
             }
             if (byName && record.publicKey() != null) {
                 for (ServerPeer peer : matches) {
