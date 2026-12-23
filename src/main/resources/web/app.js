@@ -314,7 +314,7 @@ function showCreated(config) {
 
 /** The config can't be shown again once the dialog is closed: closes it only when the user confirms. */
 function closeCreatedIfConfirmed() {
-    if (confirm('Close? This config can\'t be shown again: make sure you downloaded the .conf file or scanned '
+    if (confirm('Close? This config can\'t be shown again: make sure you saved the .conf file or scanned '
         + 'the QR code.\n\nIf it is lost, delete the config and create a new one.')) {
         createdCloseConfirmed = true;
         $('view-dialog').close();
@@ -335,14 +335,45 @@ function onCreatedClosed() {
     $('view-qr').removeAttribute('src');
 }
 
-function downloadShown() {
+/** iPhone, iPod or iPad (which presents itself as a Mac, but has a touch screen) */
+function isIos() {
+    return /iPhone|iPad|iPod/.test(navigator.userAgent)
+        || (navigator.userAgent.includes('Macintosh') && navigator.maxTouchPoints > 1);
+}
+
+/**
+ * On iOS the .conf goes to the system share sheet, as a file. Browsers inside apps (e.g. Telegram) ignore the download
+ * attribute there: they open the blob: URL as a page, and sharing that page sends its useless address, not the file.
+ */
+function canShareConf() {
+    return isIos() && Boolean(navigator.canShare)
+        && navigator.canShare({files: [new File([''], 'client.conf', {type: 'text/plain'})]});
+}
+
+async function saveShown() {
     if (!shown) {
         return;
     }
-    const url = URL.createObjectURL(new Blob([shown.conf], {type: 'text/plain'}));
+    const {conf, confFileName} = shown;
+    if (canShareConf()) {
+        try {
+            // only the file: with a title or text some apps send that instead
+            await navigator.share({files: [new File([conf], confFileName, {type: 'text/plain'})]});
+            return;
+        } catch (error) {
+            if (error.name === 'AbortError') {
+                return; // the user closed the share sheet
+            }
+        }
+    }
+    downloadConf(conf, confFileName);
+}
+
+function downloadConf(conf, confFileName) {
+    const url = URL.createObjectURL(new Blob([conf], {type: 'text/plain'}));
     const link = document.createElement('a');
     link.href = url;
-    link.download = shown.confFileName;
+    link.download = confFileName;
     document.body.append(link);
     link.click();
     link.remove();
@@ -452,7 +483,10 @@ document.addEventListener('DOMContentLoaded', () => {
     $('close-consistency').addEventListener('click', () => {
         $('consistency').hidden = true;
     });
-    $('download').addEventListener('click', downloadShown);
+    $('download').addEventListener('click', saveShown);
+    if (canShareConf()) {
+        $('download').textContent = 'Share or save .conf';
+    }
     $('close-created').addEventListener('click', closeCreatedIfConfirmed);
     // Escape: closed only when confirmed (a close that can't be prevented is undone in onCreatedClosed)
     $('view-dialog').addEventListener('cancel', (event) => {
