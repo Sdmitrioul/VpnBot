@@ -148,6 +148,12 @@ java --enable-native-access=ALL-UNNAMED \
 
 ---
 
+## Server setup
+
+`devops/setup-wireguard.sh <entry IP> <exit IP>` sets up WireGuard on two fresh servers (clients → entry → exit → internet), tests it, and prints the `VPN_*` and `SERVER_PUBLIC_IP` settings for the env file. The app isn't deployed by it. It refuses servers whose WireGuard was set up in another way, so it can't be used on an existing entry node. See [SETUP.md](SETUP.md).
+
+---
+
 ## Deploy
 
 `devops/deploy.sh` builds the jar, uploads it with `scp` and runs it as the systemd service `wireguard-vpn`. It reuses the bot's server setup as is:
@@ -251,5 +257,5 @@ src/main/java/com/dskroba/vpn/
 ├── web/                    # WebServer, AuthService, FailedLoginCounter
 └── utils/                  # IP allocation, peer blocks, wg0.conf writes, QR codes, key generation, wg commands and output parsing, process execution
 src/main/resources/web/     # index.html, app.js, app.css
-devops/                     # deploy.sh, deploy-remote.sh, monitor.sh, logback template, example properties
+devops/                     # deploy.sh, deploy-remote.sh, monitor.sh, setup-wireguard.sh, setup-wireguard-remote.sh, test/ (Docker test of the setup), logback template, example properties
 ```

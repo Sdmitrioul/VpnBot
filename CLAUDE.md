@@ -25,6 +25,8 @@ java --enable-native-access=ALL-UNNAMED \
 
 `devops/deploy.sh [deploy|status|logs|unlock|rollback|monitor-check|monitor|monitor-off]` acts on the production server over SSH (`deploy-remote.sh` is the part that runs there; `monitor.sh` is the health check script that `monitor` installs with a systemd timer).
 
+`devops/setup-wireguard.sh [setup|check|verify|remove] <entry IP> <exit IP>` sets up WireGuard on two fresh servers (`setup-wireguard-remote.sh` is the part that runs there), see `SETUP.md`. It is separate from `deploy.sh` and must never change a `wg0.conf` that it didn't create. Test it only with `devops/test/setup-wireguard-test.sh [base image]` (Docker).
+
 ## Architecture
 
 ```
