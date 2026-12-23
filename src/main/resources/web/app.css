@@ -33,13 +33,17 @@ body {
     margin: 0;
     background: var(--bg);
     color: var(--text);
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
     font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
 
 main {
-    max-width: 920px;
+    max-width: 1080px;
     margin: 0 auto;
-    padding: 24px 16px;
+    /* viewport-fit=cover: keep clear of the notch and the home indicator */
+    padding: max(24px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+        max(24px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
 }
 
 h1 {
@@ -171,6 +175,13 @@ td.mono {
     font-size: 13px;
 }
 
+td.key {
+    max-width: 12ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 .row-actions {
     text-align: right;
 }
@@ -265,6 +276,11 @@ dialog {
     color: var(--text);
     padding: 20px;
     width: min(380px, calc(100vw - 32px));
+    /* scrolls inside, e.g. on a phone in landscape */
+    max-height: calc(100vh - 32px);
+    max-height: calc(100dvh - 32px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
 }
 
 dialog::backdrop {
@@ -310,12 +326,122 @@ dialog form {
     clip: rect(0 0 0 0);
 }
 
-@media (max-width: 560px) {
-    th:nth-child(2), td:nth-child(2), th:nth-child(5), td:nth-child(5) {
+/* Touch screens (iPhone, iPad): finger-sized controls; iOS zooms the page into inputs with a font under 16px */
+@media (pointer: coarse) {
+    input {
+        font-size: 16px;
+    }
+
+    input, button, button.small {
+        min-height: 44px;
+    }
+
+    button {
+        touch-action: manipulation;
+    }
+}
+
+/*
+ * Phones and iPads in portrait: the table doesn't fit, so each config is a card with labelled lines, in as many
+ * columns as fit
+ */
+@media (max-width: 900px) {
+    .table-card {
+        background: none;
+        border: none;
+        overflow: visible;
+    }
+
+    table {
+        display: block;
+    }
+
+    tbody {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
+        gap: 12px;
+    }
+
+    thead {
         display: none;
     }
 
-    th, td {
-        padding: 10px;
+    tbody tr {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 12px 14px;
+        display: flex;
+        flex-direction: column;
+    }
+
+    td {
+        display: flex;
+        justify-content: space-between;
+        gap: 16px;
+        padding: 4px 0;
+        border: none;
+        text-align: right;
+        overflow-wrap: anywhere;
+    }
+
+    td::before {
+        content: attr(data-label);
+        flex: none;
+        color: var(--muted);
+        font: 13px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+
+    td.name {
+        font-size: 17px;
+        font-weight: 600;
+        text-align: left;
+    }
+
+    td.name::before, td.row-actions::before {
+        content: none;
+    }
+
+    td.key {
+        max-width: none;
+        white-space: normal;
+    }
+
+    td.row-actions {
+        margin-top: auto;
+        padding-top: 10px;
+    }
+
+    td.row-actions .actions, td.row-actions button {
+        flex: 1;
+    }
+}
+
+/* Phones and narrow iPad windows */
+@media (max-width: 600px) {
+    header {
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    header .actions {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+    }
+
+    #new-config {
+        grid-column: 1 / -1;
+    }
+
+    input {
+        font-size: 16px;
+    }
+
+    .login {
+        margin-top: 6vh;
+    }
+
+    dialog .actions button {
+        flex: 1;
     }
 }

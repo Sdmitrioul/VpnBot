@@ -6,6 +6,9 @@
 #   devops/deploy.sh logs       follow the application log
 #   devops/deploy.sh unlock     reset the failed login counter and start the service after a lockout
 #   devops/deploy.sh rollback   go back to the previously deployed jar
+#   devops/deploy.sh monitor-check   run the health checks once, without installing them or sending heartbeats
+#   devops/deploy.sh monitor         install or update the health checks (Better Stack heartbeats, every minute)
+#   devops/deploy.sh monitor-off     remove them (pause the heartbeats in Better Stack first)
 #
 # Settings: devops/deploy.env (see devops/deploy.env.example); environment variables override it,
 # e.g. STOP_STRAY=1 devops/deploy.sh
@@ -19,7 +22,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 SETTINGS="DEPLOY_HOST REMOTE_DIR REMOTE_ENV_FILES REMOTE_LOG_CONFIG SERVICE_NAME OLD_SERVICE JAVA_BIN JAVA_OPTS
-BACKUPS_TO_KEEP ALLOW_NEW_DB STOP_STRAY SKIP_TESTS"
+BACKUPS_TO_KEEP ALLOW_NEW_DB STOP_STRAY SKIP_TESTS EXIT_INTERFACE
+HEARTBEAT_SERVER HEARTBEAT_WIREGUARD HEARTBEAT_EXIT HEARTBEAT_WEB"
 
 # Environment variables win over devops/deploy.env
 for key in $SETTINGS; do
@@ -46,6 +50,7 @@ BACKUPS_TO_KEEP="${BACKUPS_TO_KEEP:-10}"
 ALLOW_NEW_DB="${ALLOW_NEW_DB:-0}"
 STOP_STRAY="${STOP_STRAY:-0}"
 SKIP_TESTS="${SKIP_TESTS:-0}"
+EXIT_INTERFACE="${EXIT_INTERFACE:-wg1}"
 
 JAR="build/libs/wireguard-vpn.jar"
 LOG_CONFIG="devops/logs/logback-spring.xml"
@@ -66,7 +71,8 @@ remote() {
     local action=$1
     {
         for key in REMOTE_DIR REMOTE_ENV_FILES REMOTE_LOG_CONFIG SERVICE_NAME OLD_SERVICE JAVA_BIN JAVA_OPTS \
-            BACKUPS_TO_KEEP ALLOW_NEW_DB STOP_STRAY UPLOAD_DIR EXPECTED_SHA256; do
+            BACKUPS_TO_KEEP ALLOW_NEW_DB STOP_STRAY UPLOAD_DIR EXPECTED_SHA256 \
+            EXIT_INTERFACE MONITOR_SCRIPT ${HEARTBEATS:-}; do
             printf '%s=%q\n' "$key" "${!key:-}"
         done
         printf 'ACTION=%q\n' "$action"
@@ -103,14 +109,40 @@ deploy() {
     info "Deployed to $DEPLOY_HOST"
 }
 
+# The script goes through the same ssh input as deploy-remote.sh, so nothing has to be uploaded first
+monitor_check() {
+    MONITOR_SCRIPT=$(base64 < devops/monitor.sh | tr -d '\n')
+    remote monitor-check
+}
+
+monitor() {
+    local key url seen=" "
+    local pattern='^https://[a-z0-9.-]+\.(betterstack|betteruptime)\.com/api/v1/heartbeat/[A-Za-z0-9_-]+$'
+    HEARTBEATS="HEARTBEAT_SERVER HEARTBEAT_WIREGUARD HEARTBEAT_EXIT HEARTBEAT_WEB"
+    for key in $HEARTBEATS; do
+        url="${!key:-}"
+        [ -n "$url" ] || fail "$key is not set in devops/deploy.env"
+        # The value is a secret, so it isn't printed
+        [[ "$url" =~ $pattern ]] || fail "$key is not a Better Stack heartbeat URL (https://.../api/v1/heartbeat/<token>)"
+        case "$seen" in *" $url "*) fail "$key has the same URL as another heartbeat" ;; esac
+        seen="$seen$url "
+    done
+    MONITOR_SCRIPT=$(base64 < devops/monitor.sh | tr -d '\n')
+    info "Installing the health checks on $DEPLOY_HOST"
+    remote monitor
+}
+
 case "$ACTION" in
     deploy) deploy ;;
     status) remote status ;;
     unlock) remote unlock ;;
     rollback) remote rollback ;;
+    monitor-check) monitor_check ;;
+    monitor) monitor ;;
+    monitor-off) remote monitor-off ;;
     logs)
         ssh -t "${SSH_OPTS[@]}" "$DEPLOY_HOST" \
             "S=; [ \"\$(id -u)\" -eq 0 ] || S=sudo; \$S tail -n 100 -F \"\$(ls -1t '$REMOTE_DIR'/logs/*.log | head -n 1)\"" ;;
-    -h|--help|help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' ;;
+    -h|--help|help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//' ;;
     *) fail "Unknown command '$ACTION', see devops/deploy.sh --help" ;;
 esac

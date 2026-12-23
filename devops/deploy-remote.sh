@@ -7,6 +7,8 @@ JAR="$REMOTE_DIR/wireguard-vpn.jar"
 UNIT_FILE="/etc/systemd/system/$SERVICE_NAME.service"
 BACKUP_DIR="$REMOTE_DIR/backups"
 LOCKOUT_EXIT_CODE=77
+MONITOR_NAME="$SERVICE_NAME-monitor"
+MONITOR_DIR="$REMOTE_DIR/monitor"
 
 log() { echo "  [server] $*"; }
 warn() { echo "  [server] WARNING: $*" >&2; }
@@ -298,6 +300,87 @@ unlock() {
     fi
 }
 
+# Writes monitor.sh and its settings to a directory. The settings hold the heartbeat URLs: mode 0600
+write_monitor() {
+    local dir=$1 interface key
+    interface=$(prop VPN_INTERFACE)
+    (
+        umask 077
+        printf '%s' "$MONITOR_SCRIPT" | base64 -d > "$dir/monitor.sh"
+        {
+            printf 'VPN_INTERFACE=%q\n' "${interface:-wg0}"
+            printf 'EXIT_INTERFACE=%q\n' "$EXIT_INTERFACE"
+            printf 'WEB_URL=%q\n' "$(health_url)"
+            printf 'WEB_SERVICE=%q\n' "$SERVICE_NAME"
+            for key in HEARTBEAT_SERVER HEARTBEAT_WIREGUARD HEARTBEAT_EXIT HEARTBEAT_WEB; do
+                printf '%s=%q\n' "$key" "${!key:-}"
+            done
+        } > "$dir/monitor.env"
+    )
+}
+
+# Runs the checks once from a temporary directory, without sending heartbeats
+monitor_check() {
+    local dir result=0 tool
+    for tool in curl ip wg base64; do
+        command -v "$tool" > /dev/null || die "$tool is required for the health checks"
+    done
+    dir=$(mktemp -d)
+    write_monitor "$dir"
+    bash "$dir/monitor.sh" "$dir/monitor.env" --dry-run | sed 's/^/  [server] /' || result=1
+    rm -rf "$dir"
+    return "$result"
+}
+
+monitor() {
+    # A heartbeat that was never pinged stays pending and doesn't alert, so start only from a working state
+    monitor_check || die "Nothing was installed: fix the failing checks first"
+
+    install -d -m 0700 "$MONITOR_DIR"
+    write_monitor "$MONITOR_DIR"
+    cat > "/etc/systemd/system/$MONITOR_NAME.service" <<EOF
+# Managed by devops/deploy.sh monitor
+[Unit]
+Description=VPN server health checks (Better Stack heartbeats)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env bash $MONITOR_DIR/monitor.sh $MONITOR_DIR/monitor.env
+TimeoutStartSec=55
+# Only failures reach the journal, not a start and a finish line every minute
+SyslogLevel=warning
+LogLevelMax=warning
+EOF
+    cat > "/etc/systemd/system/$MONITOR_NAME.timer" <<EOF
+# Managed by devops/deploy.sh monitor
+[Unit]
+Description=VPN server health checks, every minute
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload
+    if ! systemctl start "$MONITOR_NAME.service"; then
+        journalctl -u "$MONITOR_NAME.service" -n 10 --no-pager >&2 || true
+        die "The first run failed (see above): fix it and run 'deploy.sh monitor' again"
+    fi
+    systemctl enable --quiet "$MONITOR_NAME.timer"
+    systemctl restart "$MONITOR_NAME.timer"
+    log "All four heartbeats were sent; $MONITOR_NAME.timer repeats them every minute"
+}
+
+monitor_off() {
+    systemctl disable --now --quiet "$MONITOR_NAME.timer" 2> /dev/null || true
+    rm -f "/etc/systemd/system/$MONITOR_NAME.timer" "/etc/systemd/system/$MONITOR_NAME.service"
+    rm -rf "$MONITOR_DIR"
+    systemctl daemon-reload
+    log "Health checks removed"
+}
+
 status() {
     local lockout file
     systemctl status "$SERVICE_NAME" --no-pager -l 2>&1 | head -n 12 || true
@@ -305,6 +388,12 @@ status() {
     echo
     if [ -f "$lockout" ]; then echo "Failed login counter: $(cat "$lockout") / 3 ($lockout)"; else echo "Failed login counter: 0 / 3"; fi
     echo "Backups: $(ls -1 "$BACKUP_DIR"/data-*.tar.gz 2> /dev/null | wc -l) in $BACKUP_DIR"
+    if systemctl is-active --quiet "$MONITOR_NAME.timer"; then
+        echo "Health checks: every minute, last result: $(systemctl show -p Result --value "$MONITOR_NAME.service")"
+        journalctl -u "$MONITOR_NAME.service" --since "-1 day" -n 5 --no-pager -q 2> /dev/null || true
+    else
+        echo "Health checks: not running (deploy.sh monitor)"
+    fi
     file=$(current_log)
     if [ -n "$file" ]; then
         echo
@@ -319,5 +408,8 @@ case "$ACTION" in
     rollback) rollback ;;
     unlock) unlock ;;
     status) status ;;
+    monitor-check) monitor_check || die "Some checks failed" ;;
+    monitor) monitor ;;
+    monitor-off) monitor_off ;;
     *) die "Unknown action $ACTION" ;;
 esac

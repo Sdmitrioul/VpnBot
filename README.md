@@ -91,7 +91,7 @@ A client configuration holds the client's private key (and the preshared key): a
 | `GET` | `/api/configs/{ownerId}/{name}` | `410 Gone`: a configuration can't be shown again, its private key is not stored. If a device lost it, delete the configuration and create a new one |
 | `DELETE` | `/api/configs/{ownerId}/{name}` | Removes the peer and the configuration |
 | `GET` | `/api/reconcile` | The consistency check: `{vpnInterface, fileName, consistent, fileAvailable, liveAvailable, dbPeers, filePeers, livePeers, differences: [{kind, ownerId, owner, name, publicKey, message}]}` (`filePeers`/`livePeers` are `null` when unavailable; unknown fields are `null`). Read-only |
-| `GET` | `/` | The web page (`src/main/resources/web`) |
+| `GET` | `/` | The web page (`src/main/resources/web`). Up to 900px wide (phones, iPad in portrait) the table is shown as cards |
 
 - The session is a random token in an `HttpOnly; SameSite=Strict` cookie (`Secure` when the request came through HTTPS, based on `X-Forwarded-Proto`), valid for `WEB_SESSION_TTL` (12h by default). Sessions are kept in memory, so a restart logs everyone out.
 - `POST` and `DELETE` need an `X-Requested-With` header. Another site can't send it without a CORS preflight that is never allowed, so it can't make a visitor's browser create or delete configs, or burn login attempts.
@@ -169,6 +169,7 @@ devops/deploy.sh status     # service state, failed login counter, last log line
 devops/deploy.sh logs       # follow the newest logs/*.log
 devops/deploy.sh unlock     # after a lockout
 devops/deploy.sh rollback   # previous jar (see Rollback in Private keys are not stored)
+devops/deploy.sh monitor    # install the health checks (see Monitoring)
 ```
 
 The deploy runs these steps:
@@ -186,6 +187,31 @@ The deploy runs these steps:
 The service runs as root (it edits `/etc/wireguard`, where it also creates its temporary files and `wg0.conf.bak`, and runs `wg set` and `wg show`; it never runs `wg-quick`), like `vpn-bot.service`, with `WorkingDirectory=$REMOTE_DIR`, `Restart=on-failure` and `RestartPreventExitStatus=77`.
 
 To go back to the bot: `systemctl disable --now wireguard-vpn && systemctl enable --now vpn-bot`.
+
+---
+
+## Monitoring
+
+`devops/monitor.sh` runs on the server every minute (systemd timer `wireguard-vpn-monitor`) and pings one [Better Stack](https://betterstack.com) heartbeat per check, only while the check passes. When the pings stop, Better Stack sends an email, so a dead server is noticed too.
+
+| Heartbeat | Setting | Pinged while |
+|---|---|---|
+| `vpn-server` | `HEARTBEAT_SERVER` | the server runs and can reach Better Stack (no other check) |
+| `vpn-wireguard` | `HEARTBEAT_WIREGUARD` | `VPN_INTERFACE` and `EXIT_INTERFACE` (`wg1` by default) are both up |
+| `vpn-exit` | `HEARTBEAT_EXIT` | `1.1.1.1` or `8.8.8.8` answers HTTPS through `EXIT_INTERFACE` |
+| `vpn-web` | `HEARTBEAT_WEB` | the web page answers on the server itself (it doesn't after a lockout). A tunnel or proxy in front of it isn't checked |
+
+Setup:
+
+1. In Better Stack, open Heartbeats and create the four heartbeats: expected every 1 minute, grace period 3 minutes, email in the on-call escalation settings. The grace period covers short failures and the restart during a deploy.
+2. Put their secret URLs in `devops/deploy.env`.
+3. `devops/deploy.sh monitor-check` runs the checks once: it installs nothing and sends nothing to Better Stack.
+4. `devops/deploy.sh monitor` installs them. It stops before installing when a check fails, since a heartbeat that was never pinged doesn't alert.
+
+- Run `monitor` again after changing `monitor.sh`, the URLs, `VPN_INTERFACE`, `WEB_HOST` or `WEB_PORT`; a normal deploy doesn't touch the checks.
+- The email says which heartbeat stopped, not why: the reason is in `devops/deploy.sh status`, or `journalctl -u wireguard-vpn-monitor` on the server.
+- `devops/deploy.sh monitor-off` removes the checks. Pause the heartbeats in Better Stack first, or they will alert.
+- The URLs are secrets (whoever has one can fake a healthy check). On the server they are in `$REMOTE_DIR/monitor/monitor.env`, mode `0600`.
 
 ---
 
@@ -225,5 +251,5 @@ src/main/java/com/dskroba/vpn/
 ├── web/                    # WebServer, AuthService, FailedLoginCounter
 └── utils/                  # IP allocation, peer blocks, wg0.conf writes, QR codes, key generation, wg commands and output parsing, process execution
 src/main/resources/web/     # index.html, app.js, app.css
-devops/                     # deploy.sh, deploy-remote.sh, logback template, example properties
+devops/                     # deploy.sh, deploy-remote.sh, monitor.sh, logback template, example properties
 ```

@@ -2,7 +2,10 @@
 <html lang="en">
 <head>
     <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#f5f6f8" media="(prefers-color-scheme: light)">
+    <meta name="theme-color" content="#14171c" media="(prefers-color-scheme: dark)">
+    <meta name="format-detection" content="telephone=no">
     <meta name="robots" content="noindex, nofollow">
     <title>WireGuard VPN</title>
     <link rel="stylesheet" href="/app.css">
@@ -72,7 +75,8 @@
     <p class="warning once" role="alert">This is shown only once — save it or scan it now. The private key is not
         stored, so this config can't be shown or downloaded again.</p>
     <img id="view-qr" alt="QR code of the config" width="300" height="300">
-    <p class="muted hint">Scan it with the WireGuard app, or download the file. Treat it as a password.</p>
+    <p class="muted hint">Scan it with the WireGuard app on another device, or download the file and
+        import it into the app on this one. Treat it as a password.</p>
     <div class="actions">
         <button id="download" type="button">Download .conf</button>
         <button id="close-created" type="button" class="secondary">Close</button>
