@@ -113,6 +113,8 @@ function renderConfigs(configs) {
     $('empty').hidden = configs.length > 0;
 }
 
+const CARD_LABELS = ['Name', 'Owner', 'Address', 'Public key', 'Last handshake', 'Transfer'];
+
 function configRow(config) {
     const row = document.createElement('tr');
     row.append(
@@ -132,15 +134,19 @@ function configRow(config) {
     const actionsCell = cell('', 'row-actions');
     actionsCell.append(actions);
     row.append(actionsCell);
+    // shown by app.css on narrow screens, where a row becomes a card and the table header is hidden
+    CARD_LABELS.forEach((label, index) => {
+        row.cells[index].dataset.label = label;
+    });
     return row;
 }
 
-/** The public key, shortened; the whole key in the tooltip */
+/** The public key: app.css shortens it in the table (the whole key is in the tooltip) and shows it whole in a card */
 function publicKeyCell(config) {
     if (!config.publicKey) {
         return cell('unknown', 'mono muted', 'No public key is stored for this config: see "Check consistency"');
     }
-    return cell(`${config.publicKey.slice(0, 8)}…`, 'mono', config.publicKey);
+    return cell(config.publicKey, 'mono key', config.publicKey);
 }
 
 function handshakeCell(config) {
@@ -340,7 +346,8 @@ function downloadShown() {
     document.body.append(link);
     link.click();
     link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    // not sooner: iOS Safari reads the file only after the user accepts its download prompt
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
 // ---- Delete ----

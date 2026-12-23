@@ -91,7 +91,7 @@ A client configuration holds the client's private key (and the preshared key): a
 | `GET` | `/api/configs/{ownerId}/{name}` | `410 Gone`: a configuration can't be shown again, its private key is not stored. If a device lost it, delete the configuration and create a new one |
 | `DELETE` | `/api/configs/{ownerId}/{name}` | Removes the peer and the configuration |
 | `GET` | `/api/reconcile` | The consistency check: `{vpnInterface, fileName, consistent, fileAvailable, liveAvailable, dbPeers, filePeers, livePeers, differences: [{kind, ownerId, owner, name, publicKey, message}]}` (`filePeers`/`livePeers` are `null` when unavailable; unknown fields are `null`). Read-only |
-| `GET` | `/` | The web page (`src/main/resources/web`) |
+| `GET` | `/` | The web page (`src/main/resources/web`). Up to 900px wide (phones, iPad in portrait) the table is shown as cards |
 
 - The session is a random token in an `HttpOnly; SameSite=Strict` cookie (`Secure` when the request came through HTTPS, based on `X-Forwarded-Proto`), valid for `WEB_SESSION_TTL` (12h by default). Sessions are kept in memory, so a restart logs everyone out.
 - `POST` and `DELETE` need an `X-Requested-With` header. Another site can't send it without a CORS preflight that is never allowed, so it can't make a visitor's browser create or delete configs, or burn login attempts.
