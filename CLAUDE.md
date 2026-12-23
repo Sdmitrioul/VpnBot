@@ -23,7 +23,7 @@ java --enable-native-access=ALL-UNNAMED \
 
 `application.dev.properties` is git-ignored; create it from `devops/property/example.properties`. Real add/delete needs Linux with `wg` and the interface up; tests don't, they use fakes.
 
-`devops/deploy.sh [deploy|status|logs|unlock|rollback]` acts on the production server over SSH (`deploy-remote.sh` is the part that runs there).
+`devops/deploy.sh [deploy|status|logs|unlock|rollback|monitor-check|monitor|monitor-off]` acts on the production server over SSH (`deploy-remote.sh` is the part that runs there; `monitor.sh` is the health check script that `monitor` installs with a systemd timer).
 
 ## Architecture
 
